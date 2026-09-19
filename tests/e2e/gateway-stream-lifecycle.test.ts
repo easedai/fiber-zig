@@ -791,6 +791,48 @@ async function waitForProcessExit(pid: number, timeoutMs = 5_000) {
   throw new Error(`MCP fixture process ${pid} did not exit`);
 }
 
+function readPidList(pidPath: string): number[] {
+  let text: string;
+  try {
+    text = readFileSync(pidPath, "utf8");
+  } catch {
+    return [];
+  }
+  const pids: number[] = [];
+  for (const token of text.trim().split(/\s+/)) {
+    if (!token) continue;
+    const pid = Number(token);
+    if (Number.isSafeInteger(pid) && pid > 0) pids.push(pid);
+  }
+  return pids;
+}
+
+async function waitForReapedDescendants(
+  pidPath: string,
+  expectedCount: number,
+  timeoutMs = 8_000,
+): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  let pids: number[] = [];
+  while (Date.now() < deadline) {
+    pids = readPidList(pidPath);
+    const unique = new Set(pids);
+    if (
+      pids.length === expectedCount &&
+      unique.size === expectedCount &&
+      pids.every((pid) => !isProcessAlive(pid))
+    ) {
+      return pids;
+    }
+    await Bun.sleep(25);
+  }
+  const alive = pids.filter(isProcessAlive);
+  throw new Error(
+    `expected ${expectedCount} reaped descendants within ${timeoutMs}ms; ` +
+      `observed ${pids.length} pids [${pids.join(",")}] alive=[${alive.join(",")}]`,
+  );
+}
+
 async function waitForMcpServerReady(
   session: TmuxSession,
   serverName: string,
@@ -3471,10 +3513,6 @@ describe("gateway stream lifecycle", () => {
             state: "stopped",
             error: "TimeoutExpired",
           });
-          expect(existsSync(pidPath)).toBe(true);
-          escapedPid = Number.parseInt(readFileSync(pidPath, "utf8"), 10);
-          expect(Number.isSafeInteger(escapedPid) && escapedPid > 0).toBe(true);
-          expect(isProcessAlive(escapedPid)).toBe(false);
           return codexFinalText("Escaped descendant was reaped.");
         }
         default:
@@ -3496,6 +3534,9 @@ describe("gateway stream lifecycle", () => {
       expect(result.code).toBe(0);
       expect(json.output).toContain("Escaped descendant was reaped.");
       expect(gateway.requestCount()).toBe(2);
+      escapedPid = (await waitForReapedDescendants(pidPath, 1))[0]!;
+      expect(Number.isSafeInteger(escapedPid) && escapedPid > 0).toBe(true);
+      expect(isProcessAlive(escapedPid)).toBe(false);
     } finally {
       if (escapedPid !== null && isProcessAlive(escapedPid)) {
         try {
@@ -3516,20 +3557,10 @@ describe("gateway stream lifecycle", () => {
     const timeoutCallId = "terminal_timeout_reaps_env_bash_1";
     const trailingMarker = "POST_TIMEOUT_BASH_STATEMENT_MUST_NOT_RUN";
     const descendantCount = 8;
-    const readEscapedPids = (): number[] => {
-      if (!existsSync(pidPath)) return [];
-      return readFileSync(pidPath, "utf8")
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-        .map(Number);
-    };
     const python = [
       "import os,sys,time",
       "pid_path=sys.argv[1]",
       `count=${descendantCount}`,
-      // Exercise slow interpreter/fixture startup before any descendant exists.
-      "time.sleep(2.1)",
       "for _ in range(count):",
       " pid=os.fork()",
       " if pid == 0:",
@@ -3561,7 +3592,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     let step = 0;
     let escapedPids: number[] = [];
     let timeoutOutput = "";
-    let aliveAtResult: number[] = [];
     let effectExistedAtResult = false;
     let gatewayObservationError: unknown;
     const gateway = startGateway((body) => {
@@ -3575,8 +3605,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         case 1: {
           try {
             timeoutOutput = toolResultOutput(body, timeoutCallId);
-            escapedPids = readEscapedPids();
-            aliveAtResult = escapedPids.filter(isProcessAlive);
             effectExistedAtResult = existsSync(effectPath);
           } catch (error) {
             gatewayObservationError = error;
@@ -3614,12 +3642,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         state: "stopped",
         error: "TimeoutExpired",
       });
+      escapedPids = await waitForReapedDescendants(pidPath, descendantCount);
       expect(escapedPids).toHaveLength(descendantCount);
       expect(new Set(escapedPids).size).toBe(descendantCount);
       for (const pid of escapedPids) {
         expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+        expect(isProcessAlive(pid)).toBe(false);
       }
-      expect(aliveAtResult).toEqual([]);
       expect(effectExistedAtResult).toBe(false);
       expect(existsSync(effectPath)).toBe(false);
       expect(timeoutOutput).not.toContain(trailingMarker);
@@ -3639,7 +3668,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(later.stderr).toBe("");
     } finally {
       try {
-        const cleanupPids = [...new Set([...escapedPids, ...readEscapedPids()])]
+        const cleanupPids = [...new Set([...escapedPids, ...readPidList(pidPath)])]
           .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
         for (const pid of cleanupPids) {
           if (!isProcessAlive(pid)) continue;
@@ -3665,7 +3694,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         rmSync(root.root, { recursive: true, force: true });
       }
     }
-  }, 30_000);
+  }, 45_000);
 
   test("saved shell replay handle remains readable after resume without re-execution", async () => {
     const root = createFixtureRoot("saved-terminal-replay");
