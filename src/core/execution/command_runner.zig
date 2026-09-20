@@ -809,7 +809,7 @@ const ArtifactFile = union(enum) {
 
     fn sync(self: *ArtifactFile) !void {
         switch (self.*) {
-            .external => |file| try file.sync(io_mod.getIo()),
+            .external => |file| try io_mod.syncFile(file, @src()),
             .managed => |*file| try file.sync(),
         }
     }

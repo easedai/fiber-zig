@@ -1946,7 +1946,7 @@ fn writeLifecycle(path: []const u8, kind: LifecycleKind, value: u32) !void {
     }
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     try file.writeStreamingAll(io_mod.getIo(), &bytes);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
 }
 
 fn writeShellIdentity(
@@ -2061,7 +2061,7 @@ fn writePrivateFile(path: []const u8, bytes: []const u8, truncate: bool) !void {
     });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), bytes);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
 }
 
 fn createPrivateSignal(path: []const u8) !void {

@@ -6,6 +6,11 @@ name: CI
 # no run.
 on:
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: "Comma-separated jobs to run (blank = all)"
+        required: false
+        type: string
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -23,8 +28,8 @@ env:
 jobs:
   # Scope classifier: each changed path is static-only, a root E2E file, a
   # shared E2E input, or full pipeline. The union is the selected job set.
-  # workflow_dispatch ignores the diff and selects everything except
-  # binary-size.
+  # workflow_dispatch ignores the diff. With no jobs input it selects everything
+  # except binary-size; a non-empty jobs input selects ALWAYS_JOBS plus those names.
   scope:
     name: Select CI scope
     runs-on: ubuntu-24.04
@@ -44,7 +49,8 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python3 -m scripts.ci_scope select \
               --event "${{ github.event_name }}" \
-              --head-root .
+              --head-root . \
+              --only "${{ github.event.inputs.jobs }}"
           else
             base="${{ github.event.pull_request.base.sha }}"
             git diff --name-only --no-renames "$base"...HEAD |
@@ -591,6 +597,55 @@ jobs:
           path: ${{ runner.temp }}/tui-performance.json
           if-no-files-found: warn
 
+  # Dispatch-only (#435). The matrix takes about 20 minutes against today's
+  # session log, and #434 replaces that subsystem wholesale, so gating pull
+  # requests on a subsystem about to be deleted is noise. #434 wires the
+  # selection in once the matrix drops to roughly 2 minutes.
+  storage-bench:
+    name: Session log storage budgets
+    if: contains(fromJSON(needs.scope.outputs.jobs), 'storage-bench')
+    needs: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Zig
+        uses: aakshintala/setup-zig@8e85b004ccca16ca97fd3105612eaa043b909f27
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: ci-storage-bench-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Extract storage corpus
+        run: python3 benchmarks/corpus.py extract --out "${{ runner.temp }}/storage-corpus"
+
+      - name: Measure session-log storage costs
+        working-directory: tests/e2e
+        run: bun storage-bench.ts measure --corpus "${{ runner.temp }}/storage-corpus" --out "${{ runner.temp }}/storage.json"
+
+      - name: Enforce storage budgets
+        run: python3 benchmarks/check_storage_budgets.py --results "${{ runner.temp }}/storage.json"
+
+      - name: Upload storage results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: storage-bench
+          path: ${{ runner.temp }}/storage.json
+          if-no-files-found: warn
+
+      - name: Summarize storage results
+        if: always()
+        run: python3 benchmarks/check_storage_budgets.py --results "${{ runner.temp }}/storage.json" --summary >> "$GITHUB_STEP_SUMMARY"
+
   # Compares the head binary against the pull request's base, so it has no
   # meaning on a manual dispatch.
   binary-size:
@@ -789,6 +844,7 @@ jobs:
       - build
       - e2e
       - bench
+      - storage-bench
       - binary-size
     runs-on: ubuntu-24.04
     timeout-minutes: 5

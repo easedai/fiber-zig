@@ -445,7 +445,7 @@ test "session replay parser honors exact copied boundary" {
         defer output.close(io_mod.getIo());
         try output.writeStreamingAll(io_mod.getIo(), first);
         try output.writeStreamingAll(io_mod.getIo(), second);
-        try output.sync(io_mod.getIo());
+        try io_mod.syncFile(output, @src());
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
@@ -542,7 +542,7 @@ test "session replay parser rejects malformed or truncated bounded input" {
         var output = try tmp.dir.createFile(io_mod.getIo(), "events.jsonl", .{ .truncate = true });
         defer output.close(io_mod.getIo());
         try output.writeStreamingAll(io_mod.getIo(), malformed);
-        try output.sync(io_mod.getIo());
+        try io_mod.syncFile(output, @src());
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
@@ -569,7 +569,7 @@ test "session replay parser rejects oversized bounded frame" {
         var output = try tmp.dir.createFile(io_mod.getIo(), "events.jsonl", .{ .truncate = true });
         defer output.close(io_mod.getIo());
         try output.writeStreamingAll(io_mod.getIo(), oversized);
-        try output.sync(io_mod.getIo());
+        try io_mod.syncFile(output, @src());
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
@@ -611,7 +611,7 @@ test "session replay parser frees line allocation on every caller path" {
         var output = try tmp.dir.createFile(io_mod.getIo(), "events.jsonl", .{ .truncate = true });
         defer output.close(io_mod.getIo());
         try output.writeStreamingAll(io_mod.getIo(), frame);
-        try output.sync(io_mod.getIo());
+        try io_mod.syncFile(output, @src());
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());

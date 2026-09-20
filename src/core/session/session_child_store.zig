@@ -98,7 +98,7 @@ pub const ManagedFile = struct {
     }
 
     pub fn sync(self: *ManagedFile) !void {
-        try self.impl.file.sync(io_mod.getIo());
+        try io_mod.syncFile(self.impl.file, @src());
     }
 
     pub fn readToEnd(
@@ -844,7 +844,7 @@ pub const SessionChildCapability = struct {
         );
         defer file.close(io_mod.getIo());
         try file.setLength(io_mod.getIo(), length);
-        try file.sync(io_mod.getIo());
+        try io_mod.syncFile(file, @src());
     }
 
     pub fn iterate(

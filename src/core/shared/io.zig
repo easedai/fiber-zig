@@ -14,6 +14,7 @@ var fallback_threaded: std.Io.Threaded = .init_single_threaded;
 var global_environ: ?*const std.process.Environ.Map = null;
 var global_environ_block: ?std.process.Environ.Block = null;
 var global_raw_environ: ?RawEnviron = null;
+var trace_durable_enabled_cache: ?bool = null;
 
 pub fn setIo(zio: std.Io) void {
     real_io = process_io_for(builtin.os.tag, zio);
@@ -351,18 +352,21 @@ pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
     global_environ = m;
     global_environ_block = null;
     global_raw_environ = null;
+    trace_durable_enabled_cache = null;
 }
 
 pub fn setEnvironBlock(block: std.process.Environ.Block) void {
     global_environ = null;
     global_environ_block = block;
     global_raw_environ = null;
+    trace_durable_enabled_cache = null;
 }
 
 pub fn setRawEnviron(raw: RawEnviron) void {
     global_environ = null;
     global_environ_block = null;
     global_raw_environ = raw;
+    trace_durable_enabled_cache = null;
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
@@ -376,6 +380,34 @@ pub fn e2eFailIfDurableMutationAttempted() void {
     const enabled = getenv("FIBER_E2E_FAIL_ON_DURABLE_MUTATION") orelse return;
     if (!std.mem.eql(u8, enabled, "1")) return;
     std.process.exit(86);
+}
+
+fn durableTraceEnabled() bool {
+    if (trace_durable_enabled_cache) |enabled| return enabled;
+    const value = getenv("FIBER_TRACE_DURABLE");
+    const enabled = if (value) |v| v.len > 0 else false;
+    trace_durable_enabled_cache = enabled;
+    return enabled;
+}
+
+fn writeDurableTraceLine(line: []const u8) void {
+    std.Io.File.stderr().writeStreamingAll(getIo(), line) catch {};
+}
+
+/// Durable fsync of a file, traced when FIBER_TRACE_DURABLE is set.
+/// Pass `@src()` at the call site so the trace attributes itself.
+pub fn syncFile(file: std.Io.File, src: std.builtin.SourceLocation) !void {
+    if (!durableTraceEnabled()) return file.sync(getIo());
+    const start = nanoTimestamp();
+    try file.sync(getIo());
+    const elapsed: u64 = @intCast(nanoTimestamp() - start);
+    var buf: [512]u8 = undefined;
+    const formatted = std.fmt.bufPrint(
+        &buf,
+        "fiber-durable kind=file fn={s} at={s}:{d} ns={d}\n",
+        .{ src.fn_name, src.file, src.line, elapsed },
+    ) catch return;
+    writeDurableTraceLine(formatted);
 }
 
 pub fn environMap() ?*const std.process.Environ.Map {
@@ -499,7 +531,7 @@ pub const VerifiedDir = struct {
 };
 
 fn defaultSyncFile(_: ?*anyopaque, file: std.Io.File) anyerror!void {
-    try file.sync(getIo());
+    try syncFile(file, @src());
 }
 
 fn defaultSyncDir(_: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
@@ -563,9 +595,10 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
 /// `O_PATH` descriptor otherwise, and `fsync` rejects those with `EBADF`.
 pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
+    const start: i128 = if (durableTraceEnabled()) nanoTimestamp() else 0;
     while (true) {
         const rc = std.c.fsync(dir.handle);
-        if (rc == 0) return;
+        if (rc == 0) break;
         switch (std.c.errno(rc)) {
             .INTR => continue,
             .INVAL, .OPNOTSUPP => return error.OperationUnsupported,
@@ -575,6 +608,15 @@ pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
             else => return error.DirectorySyncFailed,
         }
     }
+    if (!durableTraceEnabled()) return;
+    const elapsed: u64 = @intCast(nanoTimestamp() - start);
+    var buf: [128]u8 = undefined;
+    const formatted = std.fmt.bufPrint(
+        &buf,
+        "fiber-durable kind=dir fn=syncVerifiedDir at=syncVerifiedDir ns={d}\n",
+        .{elapsed},
+    ) catch return;
+    writeDurableTraceLine(formatted);
 }
 
 fn openOrCreateVerifiedPrivateChild(parent: std.Io.Dir, name: []const u8) !VerifiedDir {
@@ -681,6 +723,16 @@ pub fn durableReplaceVerifiedWithOps(
         else => return error.DurableReplacePreRenameFailed,
     };
     file.writeStreamingAll(getIo(), bytes) catch return error.DurableReplacePreRenameFailed;
+    if (durableTraceEnabled()) {
+        const name_out = if (name.len > 64) name[0..64] else name;
+        var buf: [160]u8 = undefined;
+        const formatted = std.fmt.bufPrint(
+            &buf,
+            "fiber-durable kind=replace name={s} bytes={d}\n",
+            .{ name_out, bytes.len },
+        ) catch null;
+        if (formatted) |line| writeDurableTraceLine(line);
+    }
     ops.sync_file(ops.ctx, file) catch return error.DurableReplacePreRenameFailed;
     dir.dir.rename(temp_name, dir.dir, name, getIo()) catch return error.DurableReplacePreRenameFailed;
     temp_exists = false;
@@ -1119,6 +1171,46 @@ test "readFileToEndZ returns null-terminated slice" {
 test "timestamp wrappers return plausible real-clock values" {
     try std.testing.expect(milliTimestamp() > 0);
     try std.testing.expect(nanoTimestamp() > 0);
+}
+
+test "durable tracing follows FIBER_TRACE_DURABLE" {
+    const previous_map = global_environ;
+    const previous_block = global_environ_block;
+    const previous_raw = global_raw_environ;
+    const previous_cache = trace_durable_enabled_cache;
+    defer {
+        global_environ = previous_map;
+        global_environ_block = previous_block;
+        global_raw_environ = previous_raw;
+        trace_durable_enabled_cache = previous_cache;
+    }
+
+    global_environ = null;
+    global_environ_block = null;
+    global_raw_environ = null;
+    trace_durable_enabled_cache = null;
+
+    const alloc = std.testing.allocator;
+
+    var absent = std.process.Environ.Map.init(alloc);
+    defer absent.deinit();
+    setEnvironMap(&absent);
+    try std.testing.expect(!durableTraceEnabled());
+
+    var empty_value = std.process.Environ.Map.init(alloc);
+    defer empty_value.deinit();
+    try empty_value.put("FIBER_TRACE_DURABLE", "");
+    setEnvironMap(&empty_value);
+    try std.testing.expect(!durableTraceEnabled());
+
+    var enabled = std.process.Environ.Map.init(alloc);
+    defer enabled.deinit();
+    try enabled.put("FIBER_TRACE_DURABLE", "1");
+    setEnvironMap(&enabled);
+    try std.testing.expect(durableTraceEnabled());
+
+    global_environ = null;
+    trace_durable_enabled_cache = null;
 }
 
 test "writeFileAtomic replaces file content and leaves no temp file behind" {

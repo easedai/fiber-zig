@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "fiber_commit": "5c57db6496b7069a95ee136fe96cd094d21ae92d",
+  "session_format": {
+    "storage_format": "event_log_v1",
+    "schema_version": 1
+  },
+  "xz_preset": 6,
+  "generated_at": "2026-09-19",
+  "rungs": {
+    "1": {
+      "turns": 1,
+      "sha256": "21ea4ba348bbbff4faddd05261ffefe768f64373be93ace8b32d7febe575c39e",
+      "compressed_bytes": 3932,
+      "decompressed_bytes": 278798,
+      "events_jsonl_bytes": 242719
+    },
+    "120": {
+      "turns": 120,
+      "sha256": "ca51f27041bcebf62e4b52be35e8fe3d1f82eba51f9ccbddcc64e63661c3c116",
+      "compressed_bytes": 218972,
+      "decompressed_bytes": 34059208,
+      "events_jsonl_bytes": 29639026
+    },
+    "31": {
+      "turns": 31,
+      "sha256": "a8b6474697e9b19d86c57fdb298bf7dc505dc7eca018f23ba17478f99ee8f0e9",
+      "compressed_bytes": 52836,
+      "decompressed_bytes": 8778403,
+      "events_jsonl_bytes": 7649150
+    },
+    "63": {
+      "turns": 63,
+      "sha256": "775001cb4e6a7323d176caad75a0ebe8a08cc387a21a121e2bb713d49d1423aa",
+      "compressed_bytes": 111684,
+      "decompressed_bytes": 17857013,
+      "events_jsonl_bytes": 15543047
+    },
+    "9": {
+      "turns": 9,
+      "sha256": "179e3f82dea3a25cb2922d44bd3cc35d52975196e3d1982517ae403d2a882470",
+      "compressed_bytes": 16816,
+      "decompressed_bytes": 2533513,
+      "events_jsonl_bytes": 2202406
+    }
+  }
+}

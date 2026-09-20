@@ -4972,7 +4972,7 @@ fn corruptActiveWatermark(
     );
     defer watermark.close(io_mod.getIo());
     try watermark.writeStreamingAll(io_mod.getIo(), "{}\n");
-    try watermark.sync(io_mod.getIo());
+    try io_mod.syncFile(watermark, @src());
 }
 
 fn removeActiveWatermark(

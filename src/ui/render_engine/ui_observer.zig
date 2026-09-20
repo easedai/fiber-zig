@@ -284,7 +284,7 @@ pub const UiObserver = struct {
     fn writeFrameBytes(self: *UiObserver, bytes: []const u8, sync: bool) !void {
         const file = self.frames_file orelse return error.ObserverNotConfigured;
         try file.writeStreamingAll(io_mod.getIo(), bytes);
-        if (sync) try file.sync(io_mod.getIo());
+        if (sync) try io_mod.syncFile(file, @src());
     }
 
     fn selectIfArmed(
@@ -444,7 +444,7 @@ pub const UiObserver = struct {
         );
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), contents);
-        try file.sync(io_mod.getIo());
+        try io_mod.syncFile(file, @src());
     }
 
     fn readArm(self: *UiObserver, alloc: Allocator) !?Arm {

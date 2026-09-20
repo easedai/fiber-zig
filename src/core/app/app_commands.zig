@@ -2105,7 +2105,7 @@ fn writeTraceReportFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
         };
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), contents);
-        try file.sync(io_mod.getIo());
+        try io_mod.syncFile(file, @src());
 
         return path;
     }

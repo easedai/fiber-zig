@@ -81,7 +81,7 @@ const ReplayFile = union(enum) {
     fn sync(self: *ReplayFile) !void {
         switch (self.*) {
             .saved => |*file| try file.sync(),
-            .ephemeral => |file| try file.sync(io_mod.getIo()),
+            .ephemeral => |file| try io_mod.syncFile(file, @src()),
         }
     }
 

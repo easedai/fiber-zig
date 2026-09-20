@@ -36,7 +36,7 @@ fn pauseAtRequestedBoundary(
         });
         defer file.close(io_mod.getIo());
         try file.writeStreamingAll(io_mod.getIo(), @tagName(point));
-        try file.sync(io_mod.getIo());
+        try io_mod.syncFile(file, @src());
     }
 
     while (true) io_mod.sleep(std.time.ns_per_s);

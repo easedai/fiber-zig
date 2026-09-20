@@ -1344,7 +1344,7 @@ pub fn refreshRelationshipMigrationSnapshot(
         ) catch return error.InvalidSessionIndex;
         offset += count;
     }
-    target.sync(io_mod.getIo()) catch return error.InvalidSessionIndex;
+    io_mod.syncFile(target, @src()) catch return error.InvalidSessionIndex;
     var existing = openVerifiedSessionIndexFile(
         sessions,
         relationship_migration_snapshot_file,

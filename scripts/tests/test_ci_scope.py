@@ -82,8 +82,14 @@ class SelectJobsTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
 
-    def _select(self, paths: list[str], *, event: str = "pull_request"):
-        return select_jobs(paths, event=event, head_root=self.root)
+    def _select(
+        self,
+        paths: list[str],
+        *,
+        event: str = "pull_request",
+        only: list[str] | None = None,
+    ):
+        return select_jobs(paths, event=event, head_root=self.root, only=only)
 
     def _assert_jobs(self, selection, extra: list[str]) -> None:
         self.assertEqual(sorted(ALWAYS + extra), selection.jobs)
@@ -244,6 +250,20 @@ class SelectJobsTests(unittest.TestCase):
         self._assert_jobs(selection, FULL_EXTRA)
         self.assertEqual(FULL_MATRIX, selection.e2e_matrix)
         self.assertIn("native", selection.jobs)
+        self.assertNotIn("storage-bench", selection.jobs)
+        self.assertEqual(
+            "no changed path selects it", selection.reasons["storage-bench"]
+        )
+
+    def test_storage_bench_is_dispatch_only(self) -> None:
+        self._write({"src/main.zig": "pub fn main() void {}\n"})
+        source = self._select(["src/main.zig"])
+        self.assertNotIn("storage-bench", source.jobs)
+        self.assertEqual(
+            "no changed path selects it", source.reasons["storage-bench"]
+        )
+        dispatch = self._select(["src/main.zig"], event="workflow_dispatch")
+        self.assertIn("storage-bench", dispatch.jobs)
 
     def test_build_zig_is_full(self) -> None:
         self._write({"build.zig": "pub fn build() void {}\n"})
@@ -298,6 +318,35 @@ class SelectJobsTests(unittest.TestCase):
         self.assertEqual("STATIC", self._class_for(selection, "docs/old.md"))
         self._assert_jobs(selection, FULL_EXTRA)
 
+    def test_narrowed_dispatch_selects_always_plus_named_job(self) -> None:
+        selection = self._select(
+            ["README.md"],
+            event="workflow_dispatch",
+            only=["storage-bench"],
+        )
+        self.assertEqual(sorted(ALWAYS + ["storage-bench"]), selection.jobs)
+        self.assertEqual("", selection.e2e_files)
+        self.assertEqual([], selection.e2e_matrix)
+        self.assertEqual(
+            "named in manual dispatch jobs input",
+            selection.reasons["storage-bench"],
+        )
+        self.assertEqual(
+            "not named in manual dispatch jobs input",
+            selection.reasons["e2e"],
+        )
+
+    def test_narrowed_dispatch_unknown_job_raises(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            self._select(
+                ["README.md"],
+                event="workflow_dispatch",
+                only=["not-a-real-job"],
+            )
+        message = str(caught.exception)
+        self.assertIn("not-a-real-job", message)
+        self.assertIn("valid jobs", message)
+
     def test_manual_dispatch_ignores_diff_and_excludes_binary_size(self) -> None:
         selection = self._select(["README.md"], event="workflow_dispatch")
         self._assert_jobs(
@@ -309,6 +358,7 @@ class SelectJobsTests(unittest.TestCase):
                 "e2e",
                 "native",
                 "pgso-driver",
+                "storage-bench",
             ],
         )
         self.assertNotIn("binary-size", selection.jobs)

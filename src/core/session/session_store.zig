@@ -5394,7 +5394,7 @@ fn corruptPendingReplacementTimestampForTest(
         return error.TestUnexpectedResult;
     tail[match + needle.len - 1] = '1';
     try file.writePositionalAll(io_mod.getIo(), tail, prior_bytes);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
 }
 
 const MigrationBoundaryFailure = struct {
@@ -9360,7 +9360,7 @@ test "recovery verifies and copies persisted image snapshots into the new sessio
         },
     );
     try image_file.writeStreamingAll(io_mod.getIo(), image_bytes);
-    try image_file.sync(io_mod.getIo());
+    try io_mod.syncFile(image_file, @src());
     image_file.close(io_mod.getIo());
 
     var history = try alloc.alloc(session.HistoryTurn, 1);

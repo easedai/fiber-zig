@@ -26,6 +26,14 @@ SELECTABLE_JOBS = (
     "e2e",
     "bench",
     "binary-size",
+    # storage-bench is listed so workflow_dispatch selects it (select_jobs
+    # takes ALWAYS_JOBS + SELECTABLE_JOBS minus binary-size). No path class
+    # mark()s it, so a pull request never does. The matrix takes about 20
+    # minutes against today's session log, and #434 replaces that subsystem
+    # wholesale, so gating pull requests on a subsystem about to be deleted
+    # is noise (#435). #434 wires the selection in once the matrix drops to
+    # roughly 2 minutes.
+    "storage-bench",
 )
 ALL_JOBS = ALWAYS_JOBS + SELECTABLE_JOBS
 
@@ -90,10 +98,30 @@ class Selection:
         self.reasons = dict(reasons)
 
 
+def _parse_only_list(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    if not names:
+        return None
+    return names
+
+
+def _validate_only_names(only: Sequence[str]) -> None:
+    unknown = [name for name in only if name not in ALL_JOBS]
+    if not unknown:
+        return
+    valid = ", ".join(ALL_JOBS)
+    raise ValueError(
+        "unknown job {}; valid jobs: {}".format(", ".join(unknown), valid)
+    )
+
+
 def select_jobs(
     changed_paths: Sequence[str],
     event: str,
     head_root: pathlib.Path,
+    only: Sequence[str] | None = None,
 ) -> Selection:
     """Return the job selection for ``changed_paths`` against ``head_root``."""
 
@@ -113,11 +141,18 @@ def select_jobs(
     wanted, e2e_all, e2e_names, selectors = _jobs_from_classes(path_classes)
     skip_reasons: dict[str, str] = {}
 
+    dispatch_only: list[str] | None = None
     if event == "workflow_dispatch":
-        jobs = set(ALWAYS_JOBS + SELECTABLE_JOBS)
-        jobs.discard("binary-size")
-        skip_reasons["binary-size"] = "manual dispatch excludes binary-size"
-        e2e_files = "all"
+        if only:
+            _validate_only_names(only)
+            dispatch_only = list(only)
+            jobs = set(ALWAYS_JOBS) | set(only)
+            e2e_files = "all" if "e2e" in jobs else ""
+        else:
+            jobs = set(ALWAYS_JOBS + SELECTABLE_JOBS)
+            jobs.discard("binary-size")
+            skip_reasons["binary-size"] = "manual dispatch excludes binary-size"
+            e2e_files = "all"
     else:
         jobs = set(wanted)
         e2e_files = "all" if e2e_all else " ".join(sorted(e2e_names))
@@ -142,6 +177,7 @@ def select_jobs(
         jobs=jobs,
         skip_reasons=skip_reasons,
         selectors=selectors,
+        dispatch_only=dispatch_only,
     )
     return Selection(
         jobs=sorted(jobs),
@@ -353,6 +389,7 @@ def _job_reasons(
     jobs: set[str],
     skip_reasons: Mapping[str, str],
     selectors: Mapping[str, Sequence[str]],
+    dispatch_only: Sequence[str] | None = None,
 ) -> dict[str, str]:
     reasons: dict[str, str] = {}
     for job in ALL_JOBS:
@@ -363,13 +400,22 @@ def _job_reasons(
             reasons[job] = "always selected"
             continue
         if job not in jobs:
-            reasons[job] = "no changed path selects it"
+            if event == "workflow_dispatch" and dispatch_only is not None:
+                reasons[job] = "not named in manual dispatch jobs input"
+            else:
+                reasons[job] = "no changed path selects it"
             continue
         if job == "build":
             reasons[job] = "selected whenever e2e is selected"
             continue
         if event == "workflow_dispatch":
-            reasons[job] = "manual dispatch selects every job except binary-size"
+            if dispatch_only is not None:
+                if job in jobs:
+                    reasons[job] = "named in manual dispatch jobs input"
+                else:
+                    reasons[job] = "not named in manual dispatch jobs input"
+            else:
+                reasons[job] = "manual dispatch selects every job except binary-size"
             continue
         marked = list(selectors.get(job, ()))
         if marked:
@@ -408,11 +454,17 @@ def _log_selection(selection: Selection) -> None:
 
 def _cmd_select(args: argparse.Namespace) -> int:
     paths = [line.strip() for line in sys.stdin if line.strip()]
-    selection = select_jobs(
-        paths,
-        event=args.event,
-        head_root=args.head_root,
-    )
+    only = _parse_only_list(args.only)
+    try:
+        selection = select_jobs(
+            paths,
+            event=args.event,
+            head_root=args.head_root,
+            only=only,
+        )
+    except ValueError as exc:
+        sys.stderr.write("{}\n".format(exc))
+        return 1
     _write_outputs(selection)
     _log_selection(selection)
     return 0
@@ -451,6 +503,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
     )
     select_parser.add_argument("--head-root", type=pathlib.Path, required=True)
+    select_parser.add_argument(
+        "--only",
+        default=None,
+        help="comma-separated job names for workflow_dispatch (empty = no narrowing)",
+    )
     subparsers.add_parser("aggregate", help="fail-close the CI aggregate check")
     args = parser.parse_args(argv)
     if args.command == "select":

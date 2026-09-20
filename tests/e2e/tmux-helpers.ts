@@ -1516,6 +1516,34 @@ export function codexFinalText(text: string): string {
     'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}\n\n';
 }
 
+// OpenAI Responses reasoning item. Fiber parses these events and keeps the
+// item id; it does not persist summary text or encrypted_content today (issue
+// #443). Realistic signature sizing here matters when #434 persists reasoning:
+// regenerated corpus rungs will carry representative bytes without changing
+// this generator again.
+export function codexReasoning(
+  text: string,
+  itemId = "rs_1",
+  encryptedContentBytes = 1574,
+): string {
+  const encrypted_content = "x".repeat(encryptedContentBytes);
+  return `data: ${JSON.stringify({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "reasoning" },
+    })}\n\n` +
+    `data: ${JSON.stringify({
+      type: "response.reasoning_summary_text.delta",
+      output_index: 0,
+      delta: text,
+    })}\n\n` +
+    `data: ${JSON.stringify({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { id: itemId, type: "reasoning", summary: [], encrypted_content },
+    })}\n\n`;
+}
+
 export function codexToolCall(callId: string, name: string, args: object): string {
   return `data: ${JSON.stringify({
     type: "response.output_item.added",

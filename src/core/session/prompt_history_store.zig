@@ -131,7 +131,7 @@ pub const Store = struct {
         }
 
         try file.writePositionalAll(io_mod.getIo(), line, boundary);
-        file.sync(io_mod.getIo()) catch return error.PromptHistoryWriteFailed;
+        io_mod.syncFile(file, @src()) catch return error.PromptHistoryWriteFailed;
         const committed_length = boundary + line.len;
         if (committed_length <= compaction_threshold_bytes) return .appended;
 
@@ -716,13 +716,13 @@ fn repairIncompleteTail(file: std.Io.File) !void {
         if (read_count != read_len) return error.PromptHistoryWriteFailed;
         if (std.mem.lastIndexOfScalar(u8, buffer[0..read_count], '\n')) |newline| {
             try file.setLength(io_mod.getIo(), start + newline + 1);
-            try file.sync(io_mod.getIo());
+            try io_mod.syncFile(file, @src());
             return;
         }
         cursor = start;
     }
     try file.setLength(io_mod.getIo(), 0);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
 }
 
 fn readLineAt(

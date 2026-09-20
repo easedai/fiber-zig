@@ -163,7 +163,7 @@ pub const Store = struct {
             var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), temp_path, .{ .truncate = true });
             defer file.close(io_mod.getIo());
             try file.writeStreamingAll(io_mod.getIo(), bytes);
-            try file.sync(io_mod.getIo());
+            try io_mod.syncFile(file, @src());
         }
 
         try std.Io.Dir.renameAbsolute(temp_path, path, io_mod.getIo());

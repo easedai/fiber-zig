@@ -210,7 +210,7 @@ pub const Store = struct {
                 file = null;
             } else {
                 try file.?.writePositionalAll(io_mod.getIo(), append_bytes.written(), boundary);
-                file.?.sync(io_mod.getIo()) catch return error.UsageWriteFailed;
+                io_mod.syncFile(file.?, @src()) catch return error.UsageWriteFailed;
             }
         }
 
@@ -1269,7 +1269,7 @@ test "profile usage store repairs an incomplete tail and records the gap" {
     var file = (try store.openUsage(true, false)).?;
     const length = try file.length(io_mod.getIo());
     try file.writePositionalAll(io_mod.getIo(), "{\"schema_version\":1", length);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
     file.close(io_mod.getIo());
     try std.testing.expectError(error.UsageStoreIncomplete, store.load(alloc));
 
@@ -1318,7 +1318,7 @@ test "profile usage store records a repaired tail when the replayed fact is dupl
     var file = (try store.openUsage(true, false)).?;
     const length = try file.length(io_mod.getIo());
     try file.writePositionalAll(io_mod.getIo(), "{\"schema_version\":1", length);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
     file.close(io_mod.getIo());
 
     try std.testing.expectEqual(

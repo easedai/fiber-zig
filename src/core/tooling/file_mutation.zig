@@ -530,7 +530,7 @@ fn applyWithTestControls(
             error.IoFailure => .io_failure,
         });
     };
-    stage.sync(io_mod.getIo()) catch return resources.reject(.io_failure);
+    io_mod.syncFile(stage, @src()) catch return resources.reject(.io_failure);
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
 
     if (test_controls.after_stage) |after_stage| {

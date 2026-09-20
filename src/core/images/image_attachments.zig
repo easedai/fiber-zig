@@ -488,7 +488,7 @@ pub fn captureInlineImageBytes(
         );
         defer source.close(io_mod.getIo());
         try source.writeStreamingAll(io_mod.getIo(), bytes);
-        try source.sync(io_mod.getIo());
+        try io_mod.syncFile(source, @src());
     }
 
     const source_path = try std.fs.path.join(alloc, &.{ snapshot_dir, source_name });
@@ -725,7 +725,7 @@ fn streamSourceToFile(
         written += n;
     }
     try budget.check();
-    try destination.sync(io_mod.getIo());
+    try io_mod.syncFile(destination, @src());
 
     var digest: [Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
@@ -1195,7 +1195,7 @@ pub fn copyVerifiedImageAttachmentToDir(
     );
     defer destination.close(io_mod.getIo());
     try destination.writeStreamingAll(io_mod.getIo(), verified.bytes);
-    try destination.sync(io_mod.getIo());
+    try io_mod.syncFile(destination, @src());
     try snapshot_dir_handle.rename(
         temp_name,
         snapshot_dir_handle,

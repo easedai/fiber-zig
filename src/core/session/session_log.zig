@@ -2249,7 +2249,7 @@ fn createNativeSession(
         return error.SessionStartFailed;
     options.test_controls.boundary(.after_event_append) catch
         return error.SessionStartFailed;
-    event_log.sync(io_mod.getIo()) catch return error.SessionStartFailed;
+    io_mod.syncFile(event_log, @src()) catch return error.SessionStartFailed;
     options.test_controls.boundary(.after_event_sync) catch
         return error.SessionStartFailed;
 
@@ -2444,7 +2444,7 @@ fn openWritableSession(
     );
     if (length > position.through_event_log_bytes) {
         try event_log.setLength(io_mod.getIo(), position.through_event_log_bytes);
-        try event_log.sync(io_mod.getIo());
+        try io_mod.syncFile(event_log, @src());
     }
     const active_id = try alloc.dupe(u8, writable.session_id);
     errdefer alloc.free(active_id);
@@ -2890,7 +2890,7 @@ fn resolvePublicationIntent(
             }
             if (length > intent.prior.through_event_log_bytes) {
                 try log.setLength(io_mod.getIo(), intent.prior.through_event_log_bytes);
-                try log.sync(io_mod.getIo());
+                try io_mod.syncFile(log, @src());
             }
             try requireValidRecoveryPosition(alloc, log, intent.prior);
         } else {
@@ -3207,7 +3207,7 @@ fn publishFrames(
         }
         if (current_length > prior.through_event_log_bytes) {
             try log.setLength(io_mod.getIo(), prior.through_event_log_bytes);
-            try log.sync(io_mod.getIo());
+            try io_mod.syncFile(log, @src());
         }
         log.writePositionalAll(
             io_mod.getIo(),
@@ -3217,7 +3217,7 @@ fn publishFrames(
     }
     options.test_controls.boundary(.after_event_append) catch
         return handlePreIntentFailure(log, prior, failed_tail);
-    log.sync(io_mod.getIo()) catch
+    io_mod.syncFile(log, @src()) catch
         return handlePreIntentFailure(log, prior, failed_tail);
     options.test_controls.boundary(.after_event_sync) catch
         return handlePreIntentFailure(log, prior, failed_tail);
@@ -3704,7 +3704,7 @@ fn confirmWritableNamespace(
         }
         if (length > position.through_event_log_bytes) {
             try log.setLength(io_mod.getIo(), position.through_event_log_bytes);
-            try log.sync(io_mod.getIo());
+            try io_mod.syncFile(log, @src());
         }
         const next_state = session_replay.replayBoundary(alloc, log, position) catch |err| switch (err) {
             error.OutOfMemory => return error.SessionReplayResourceExhausted,
@@ -3736,7 +3736,7 @@ fn handlePreIntentFailure(
 
 fn rollbackTail(log: std.Io.File, prior: CommitPosition) !void {
     try log.setLength(io_mod.getIo(), prior.through_event_log_bytes);
-    try log.sync(io_mod.getIo());
+    try io_mod.syncFile(log, @src());
 }
 
 fn handleIntentFailure(
@@ -4016,7 +4016,7 @@ fn makeCleanupCandidatesForTest(
     var file = try createManagedFile(&loaded.log.dir, temp_name);
     defer file.close(io_mod.getIo());
     try file.writePositionalAll(io_mod.getIo(), "orphan\n", 0);
-    try file.sync(io_mod.getIo());
+    try io_mod.syncFile(file, @src());
     const watermark_suffix = identifierHex(randomIdentifier());
     const watermark_name = try std.fmt.allocPrint(
         alloc,
@@ -4371,7 +4371,7 @@ fn replaceFrameByteForTest(
         return error.TestUnexpectedResult;
     line.bytes[match + needle.len - 1] = replacement;
     try log.writePositionalAll(io_mod.getIo(), line.bytes, frame_offset);
-    try log.sync(io_mod.getIo());
+    try io_mod.syncFile(log, @src());
 }
 
 fn corruptReplacementCommitTimestampForTest(
@@ -4402,7 +4402,7 @@ fn corruptReplacementCommitTimestampForTest(
                 return error.TestUnexpectedResult;
             line.bytes[match + needle.len - 1] = '1';
             try log.writePositionalAll(io_mod.getIo(), line.bytes, offset);
-            try log.sync(io_mod.getIo());
+            try io_mod.syncFile(log, @src());
             return;
         }
         offset = line.next_offset;
@@ -5907,7 +5907,7 @@ test "degraded retry replaces current state when the expected tail is not exact"
         "!",
         prior.through_event_log_bytes,
     );
-    try log.sync(io_mod.getIo());
+    try io_mod.syncFile(log, @src());
     log.close(io_mod.getIo());
 
     try loaded.retryDegradedWithStateReplacement(alloc, next, .{});
@@ -6358,7 +6358,7 @@ test "event append rejects a truncated committed prefix without extending it" {
         );
         defer log.close(io_mod.getIo());
         try log.setLength(io_mod.getIo(), truncated_length);
-        try log.sync(io_mod.getIo());
+        try io_mod.syncFile(log, @src());
     }
 
     try std.testing.expectError(
@@ -6518,7 +6518,7 @@ test "writable open state preserves compaction accounting after a stale event fi
         try log.readPositionalAll(io_mod.getIo(), &first, 0),
     );
     try log.writePositionalAll(io_mod.getIo(), &first, 0);
-    try log.sync(io_mod.getIo());
+    try io_mod.syncFile(log, @src());
 
     var opened = try loadOpenState(
         alloc,
@@ -6596,7 +6596,7 @@ test "orphan cleanup removes legacy debris and preserves live session files" {
     defer malformed.close(io_mod.getIo());
     const length = try malformed.length(io_mod.getIo());
     try malformed.writePositionalAll(io_mod.getIo(), "not-json\n", length);
-    try malformed.sync(io_mod.getIo());
+    try io_mod.syncFile(malformed, @src());
 
     const report = try loaded.cleanupOrphans(alloc, .delete);
     try std.testing.expectEqual(@as(usize, 2), report.removed);
