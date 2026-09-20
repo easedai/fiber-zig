@@ -370,6 +370,17 @@ pub const StdioDispatcher = struct {
         return self.pending.count();
     }
 
+    pub fn committedRequestCount(self: *StdioDispatcher) usize {
+        self.state_mutex.lockUncancelable(io_mod.getIo());
+        defer self.state_mutex.unlock(io_mod.getIo());
+        var count: usize = 0;
+        var iterator = self.pending.valueIterator();
+        while (iterator.next()) |pending| {
+            if (pending.*.write_committed) count += 1;
+        }
+        return count;
+    }
+
     pub fn hasNotificationSink(self: *StdioDispatcher) bool {
         self.state_mutex.lockUncancelable(io_mod.getIo());
         defer self.state_mutex.unlock(io_mod.getIo());
@@ -1976,6 +1987,7 @@ test "request readiness distinguishes registration from committed transport" {
     try readiness.waitRegistered(deadline, null);
     try std.testing.expectEqual(RequestReadiness.State.registered, readiness.current());
     try std.testing.expectEqual(@as(usize, 1), dispatcher.pendingRequestCount());
+    try std.testing.expectEqual(@as(usize, 0), dispatcher.committedRequestCount());
 
     dispatcher.write_mutex.unlock(io_mod.getIo());
     write_locked = false;

@@ -20247,7 +20247,7 @@ test "in-flight calls on adopted servers finish once across finalize" {
         .clock = .awake,
         .raw = .fromSeconds(10),
     });
-    while (dispatcher.pendingRequestCount() == 0) {
+    while (dispatcher.committedRequestCount() == 0) {
         if (!std.Io.Clock.Timestamp.compare(
             std.Io.Clock.Timestamp.now(std.testing.io, .awake),
             .lt,
