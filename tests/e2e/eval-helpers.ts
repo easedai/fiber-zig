@@ -62,7 +62,7 @@ export function cleanupIsolatedTestHome(home: string): void {
 
 // Generic fx CLI runner for deterministic command coverage.
 
-export type FxSettledOn = "close" | "drain-grace" | "error";
+export type FxSettledOn = "close" | "drain-grace" | "error" | "unreaped";
 
 export interface FxRunResult {
   stdout: string;
@@ -153,8 +153,8 @@ export async function runFx(
     // the wait, because the wait is the `close` event. `unref()` only drops
     // the ChildProcess from the event-loop refcount; it does not orphan the
     // OS process. A successful run stays referenced so the loop waits for
-    // `close`. The error and drain-grace paths `unref()` after they settle
-    // without waiting for `close`.
+    // `close`. The error, drain-grace, and unreaped paths `unref()` after
+    // they settle without waiting for `close`.
     const child = nodeSpawn(FIBER_BIN, args, {
       env,
       cwd: cwd ?? REPO_ROOT,
@@ -173,6 +173,7 @@ export async function runFx(
     let survivingGroupPids: number[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let unreapedTimer: ReturnType<typeof setTimeout> | undefined;
 
     const settle = (
       code: number | null,
@@ -183,6 +184,7 @@ export async function runFx(
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       if (drainTimer !== undefined) clearTimeout(drainTimer);
+      if (unreapedTimer !== undefined) clearTimeout(unreapedTimer);
       resolvePromise({
         stdout: Buffer.concat(stdoutBufs).toString(),
         stderr: Buffer.concat(stderrBufs).toString(),
@@ -221,10 +223,29 @@ export async function runFx(
       timedOut = true;
       processStateAtTimeout = captureFxProcessState();
       killSent = killProcessGroup();
+      // SIGKILL is not a settle. drain-grace starts only at `exit`, so a
+      // wedged direct child (missed kill, D-state, re-parent) would wait
+      // forever. This timer settles even if `exit` and `close` never come.
+      unreapedTimer = setTimeout(() => {
+        if (settled) return;
+        const pid = child.pid;
+        if (pid !== undefined && pid > 0) {
+          survivingGroupPids = listProcessGroupPids(pid);
+        }
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        settle(null, null, "unreaped");
+      }, stdioDrainGraceMs);
     }, timeoutMs);
 
     child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
+      if (unreapedTimer !== undefined) {
+        clearTimeout(unreapedTimer);
+        unreapedTimer = undefined;
+      }
       drainTimer = setTimeout(() => {
         if (settled) return;
         stdioDrainIncomplete = true;
