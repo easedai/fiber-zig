@@ -73,6 +73,7 @@ export interface FxRunResult {
   pid: number | null;
   processStateAtTimeout: string;
   processStateAfterClose: string;
+  stdioDrainIncomplete: boolean;
 }
 
 function captureFxProcessState(): string {
@@ -104,6 +105,7 @@ export async function runFx(
   }
 
   const { cwd, timeoutMs = 15_000 } = opts;
+  const stdioDrainGraceMs = 2_000;
 
   return new Promise<FxRunResult>((resolvePromise) => {
     const env: Record<string, string | undefined> = {
@@ -120,30 +122,35 @@ export async function runFx(
         env[key] = value;
       }
     }
+
+    // `detached` puts the child in its own process group so a timeout can
+    // SIGKILL grandchildren that inherited stdout/stderr. Without that, Node
+    // never emits `close` (pipes stay open) and the timeout cannot rescue
+    // the wait, because the wait is the `close` event. Do not `unref()`: a
+    // successful run must still be waited on, or the child is orphaned.
     const child = nodeSpawn(FIBER_BIN, args, {
       env,
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
     });
 
     const stdoutBufs: Buffer[] = [];
     const stderrBufs: Buffer[] = [];
-    child.stdout.on("data", (d: Buffer) => stdoutBufs.push(d));
-    child.stderr.on("data", (d: Buffer) => stderrBufs.push(d));
-    child.stdin.end(opts.stdin);
-
     const startedAtMs = performance.now();
+    let settled = false;
     let timedOut = false;
     let killSent = false;
     let processStateAtTimeout = "";
-    const timer = setTimeout(() => {
-      timedOut = true;
-      processStateAtTimeout = captureFxProcessState();
-      killSent = child.kill("SIGKILL");
-    }, timeoutMs);
+    let stdioDrainIncomplete = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
-    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
-      clearTimeout(timer);
+    const settle = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
       resolvePromise({
         stdout: Buffer.concat(stdoutBufs).toString(),
         stderr: Buffer.concat(stderrBufs).toString(),
@@ -155,7 +162,56 @@ export async function runFx(
         pid: child.pid ?? null,
         processStateAtTimeout,
         processStateAfterClose: code === 0 && !timedOut ? "" : captureFxProcessState(),
+        stdioDrainIncomplete,
       });
+    };
+
+    const killProcessGroup = (): boolean => {
+      const pid = child.pid;
+      if (pid !== undefined && pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL");
+          return true;
+        } catch {
+          // ESRCH: the group is already gone.
+        }
+      }
+      return child.kill("SIGKILL");
+    };
+
+    child.stdout?.on("data", (d: Buffer) => stdoutBufs.push(d));
+    child.stderr?.on("data", (d: Buffer) => stderrBufs.push(d));
+    child.stdin?.end(opts.stdin);
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      processStateAtTimeout = captureFxProcessState();
+      killSent = killProcessGroup();
+    }, timeoutMs);
+
+    child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+      drainTimer = setTimeout(() => {
+        stdioDrainIncomplete = true;
+        if (!killSent) killProcessGroup();
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        settle(code, signal);
+      }, stdioDrainGraceMs);
+    });
+
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      settle(code, signal);
+    });
+
+    child.on("error", (err: Error) => {
+      stderrBufs.push(Buffer.from(`${err.message}\n`));
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      settle(null, null);
     });
   });
 }
