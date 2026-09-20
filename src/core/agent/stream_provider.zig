@@ -230,6 +230,7 @@ pub const FailureKind = enum {
     bad_gateway,
     unavailable,
     gateway_timeout,
+    stream_stalled,
     provider_error,
 };
 

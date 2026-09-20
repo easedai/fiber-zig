@@ -272,6 +272,66 @@ test "interrupted stream keeps its item ids across persist, reopen, and resume" 
     try std.testing.expectEqualStrings(reasoning_id, final_turn.assistant.reasoning_item_ids[0]);
 }
 
+test "stream stalled checkpoint round trips through codec and retry" {
+    const alloc = std.testing.allocator;
+    const chunks = [_][]const u8{"Partial answer"};
+    const stall = FakeCompletion{
+        .chunks = &chunks,
+        .failure_kind = .stream_stalled,
+        .err_body = "codex stream stalled",
+    };
+    const completions = [_]FakeCompletion{stall};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.account_id = @constCast("acct_1");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+    const live = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
+    try std.testing.expectEqual(types.ModelRecoveryCause.stream_stalled, live.cause);
+    try std.testing.expectEqualStrings("Partial answer", live.assistant_source);
+
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    try session_codec.writeRecoveryCheckpoint(&encoded.writer, live);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+    defer parsed.deinit();
+    var checkpoint = try session_codec.parseRecoveryCheckpoint(alloc, parsed.value);
+    defer checkpoint.deinit(alloc);
+    try std.testing.expectEqual(types.ModelRecoveryCause.stream_stalled, checkpoint.cause);
+    try std.testing.expectEqualStrings("Partial answer", checkpoint.assistant_source);
+
+    const resume_chunks = [_][]const u8{" resumed"};
+    const resume_completions = [_]FakeCompletion{.{
+        .chunks = &resume_chunks,
+        .content = "Partial answer resumed",
+    }};
+    var resume_gateway = FakeGateway.init(alloc, &resume_completions);
+    defer resume_gateway.deinit();
+    var resume_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer resume_hooks.deinit();
+    var resume_fixture = PromptFixture{};
+    var job2 = resume_fixture.job();
+    job2.account_id = @constCast("acct_1");
+    job2.recovery_checkpoint = checkpoint;
+    try runFakePrompt(&resume_gateway, &resume_hooks, resume_fixture.config(), job2);
+
+    try std.testing.expectEqual(@as(usize, 1), resume_gateway.request_bodies.items.len);
+    var completed: ?HistoryTurn = null;
+    for (resume_hooks.history_turns.items) |turn| {
+        if (turn == .assistant) completed = turn;
+    }
+    const final_turn = completed orelse return error.TestMissingCompletedTurn;
+    try std.testing.expectEqualStrings("Partial answer resumed", final_turn.assistant.assistant);
+}
+
 test "streamed presentation preserves raw partial through cancellation" {
     const alloc = std.testing.allocator;
     const invisible_chunks = [_][]const u8{" \t\r\n"};

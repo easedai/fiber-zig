@@ -117,6 +117,98 @@ test "processQueuedPrompt propagates completed summary with durable history" {
     );
 }
 
+test "processQueuedPrompt pauses a stalled stream without retry" {
+    const alloc = std.testing.allocator;
+    const timeout = FakeCompletion{
+        .failure_kind = .stream_stalled,
+        .err_body = "codex stream stalled",
+    };
+    const completions = [_]FakeCompletion{timeout} ** 10;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+    const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
+    try std.testing.expectEqual(@as(usize, 1), checkpoint.consumed_provider_attempts);
+    try std.testing.expect(!checkpoint.outstanding_reservation);
+    try std.testing.expectEqual(types.ModelRecoveryAction.paused, checkpoint.action);
+    try std.testing.expectEqual(types.ModelRecoveryCause.stream_stalled, checkpoint.cause);
+    try std.testing.expect(hooks.route_recovery_statuses.items.len > 0);
+    const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(@as(?types.ModelRecoveryCause, .stream_stalled), status.cause);
+    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "⚠ Stream timed out · codex stream stalled · recovery paused after 1/10 attempts",
+        status.label(&label_buf),
+    );
+    for (hooks.route_recovery_statuses.items) |recovery_status| {
+        try std.testing.expect(recovery_status.kind != .auto_retry);
+    }
+}
+
+test "processQueuedPrompt stops a cancelled stalled stream as interrupted" {
+    const alloc = std.testing.allocator;
+    const chunks = [_][]const u8{"Partial answer"};
+    const completions = [_]FakeCompletion{.{
+        .chunks = &chunks,
+        .failure_kind = .stream_stalled,
+        .err_body = "codex stream stalled",
+        .cancel_after_chunks = true,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    try std.testing.expectEqualStrings("Partial answer", hooks.history_turns.items[0].interrupted.assistant.?);
+}
+
+test "processQueuedPrompt does not label HTTP 504 as a stalled stream" {
+    const alloc = std.testing.allocator;
+    const timeout = FakeCompletion{
+        .status = .gateway_timeout,
+        .err_body = "stream exceeded maximum duration",
+    };
+    const completions = [_]FakeCompletion{timeout};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.max_provider_attempts = 1;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+    const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
+    try std.testing.expectEqual(types.ModelRecoveryCause.provider_unavailable, checkpoint.cause);
+    const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(@as(?types.ModelRecoveryCause, .provider_unavailable), status.cause);
+    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    const label = status.label(&label_buf);
+    try std.testing.expect(std.mem.find(u8, label, "Provider unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, label, "Stream timed out") == null);
+}
+
 test "processQueuedPrompt pauses missing finish without synthesizing output" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .omit_finish = true }};

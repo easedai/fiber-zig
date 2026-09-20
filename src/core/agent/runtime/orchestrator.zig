@@ -2745,6 +2745,7 @@ fn restoredRecoveryCause(
         .network_interrupted => .transport_interrupted,
         .response_interrupted => .response_interrupted,
         .provider_unavailable => .provider_unavailable,
+        .stream_stalled => .stream_stalled,
         .rate_limited => .rate_limited,
         .system_resumed => .system_resumed,
         .authentication => .authentication,
@@ -2889,6 +2890,7 @@ fn checkpointCause(
         .transport_interrupted => .network_interrupted,
         .response_interrupted => .response_interrupted,
         .provider_unavailable => .provider_unavailable,
+        .stream_stalled => .stream_stalled,
         .rate_limited => .rate_limited,
         .system_resumed => .system_resumed,
         .authentication => .authentication,
@@ -3078,6 +3080,7 @@ fn retainCompletedResultInTurnArena(result: *runtime_gateway_step.StreamResult) 
 fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
     return switch (kind) {
         .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+        .stream_stalled => false,
         else => false,
     };
 }
@@ -3093,6 +3096,7 @@ fn failureHttpStatus(kind: agent_stream_provider.FailureKind) std.http.Status {
         .bad_gateway => .bad_gateway,
         .unavailable => .service_unavailable,
         .gateway_timeout => .gateway_timeout,
+        .stream_stalled => .request_timeout,
         .provider_error => .bad_gateway,
     };
 }
@@ -3319,6 +3323,7 @@ fn auto_retry_status(
             .transport_interrupted => .network_interrupted,
             .response_interrupted => .response_interrupted,
             .provider_unavailable => .provider_unavailable,
+            .stream_stalled => .stream_stalled,
             .rate_limited => .rate_limited,
             .system_resumed => .system_resumed,
             .authentication => .authentication,
@@ -5442,81 +5447,51 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind)) {
-                const cause: model_response_recovery.FailureCause = if (failure.kind == .rate_limited)
-                    .rate_limited
-                else
-                    .provider_unavailable;
-                const diagnostic = try httpFailureDiagnostic(
-                    arena,
-                    failureHttpStatus(failure.kind),
-                    failure.detail orelse "",
-                );
-                latest_recovery_diagnostic = diagnostic;
-                const route_changed = disableFastRouteAfterFailure(
-                    &route_fast_mode,
-                    &gateway_model,
-                    job.model,
-                    cause,
-                    streamReplaySafe(&stream_ctx),
-                    step_ctx,
-                );
-                const decision = model_response_recovery.decide(.{
-                    .cause = cause,
-                    .delivery = .possibly_sent,
-                    .attempts = .{ .consumed = semantic_attempt + 1, .limit = semantic_limit },
-                    .pacing = retry_pacing,
-                    .output = if (stream_ctx.raw_text.items.len > 0) .partial else .none,
-                    .tool = effectiveRecoveryToolEvidence(
+            if (response_failure) |failure| {
+                const stalled = failure.kind == .stream_stalled;
+                if (stalled or isRetryableModelFailure(failure.kind)) {
+                    const cause: model_response_recovery.FailureCause = if (failure.kind == .rate_limited)
+                        .rate_limited
+                    else if (stalled)
+                        .stream_stalled
+                    else
+                        .provider_unavailable;
+                    const diagnostic = if (stalled)
+                        if (failure.detail) |detail|
+                            types.ModelFailureDiagnostic.init(detail)
+                        else
+                            types.ModelFailureDiagnostic.forCause(.stream_stalled)
+                    else
+                        try httpFailureDiagnostic(
+                            arena,
+                            failureHttpStatus(failure.kind),
+                            failure.detail orelse "",
+                        );
+                    latest_recovery_diagnostic = diagnostic;
+                    const route_changed = disableFastRouteAfterFailure(
+                        &route_fast_mode,
+                        &gateway_model,
+                        job.model,
+                        cause,
+                        streamReplaySafe(&stream_ctx),
+                        step_ctx,
+                    );
+                    const tool_evidence = effectiveRecoveryToolEvidence(
                         preserved_tool_evidence,
                         response_completion,
                         &stream_ctx,
-                    ),
-                    .retry_after_seconds = failure.retry_after_seconds,
-                    .cancelled = config.cancel_flag.load(.seq_cst),
-                });
-                if (decision.strategy == .pause) {
-                    try persistRecoveryCheckpoint(
-                        deps,
-                        arena,
-                        job,
-                        within_turn_suffix.items,
-                        try recoveryCheckpointAssistantSource(
-                            arena,
-                            stop_state,
-                            stream_ctx.raw_text.items,
-                        ),
-                        &stream_ctx,
-                        gateway_model,
-                        selected_fast_mode,
-                        route_fast_mode,
-                        semantic_limit,
-                        semantic_attempt + 1,
-                        false,
-                        cause,
-                        .pause,
-                        effectiveRecoveryToolEvidence(
-                            preserved_tool_evidence,
-                            response_completion,
-                            &stream_ctx,
-                        ),
-                        step_ctx,
                     );
-                    try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                    try finishRecoveryPaused(
-                        deps,
-                        finalization,
-                        &finish_trace,
-                        cause,
-                        semantic_attempt + 1,
-                        semantic_limit,
-                        recoveryRequiredAction(decision.required_action),
-                        diagnostic,
-                    );
-                    return;
-                }
-                if (decision.reserve_provider_attempt) {
-                    if (route_changed) {
+                    const decision = model_response_recovery.decide(.{
+                        .cause = cause,
+                        .delivery = .possibly_sent,
+                        .attempts = .{ .consumed = semantic_attempt + 1, .limit = semantic_limit },
+                        .pacing = retry_pacing,
+                        .output = if (stream_ctx.raw_text.items.len > 0) .partial else .none,
+                        .tool = tool_evidence,
+                        .retry_after_seconds = failure.retry_after_seconds,
+                        .cancelled = config.cancel_flag.load(.seq_cst),
+                    });
+                    if (decision.strategy == .pause) {
                         try persistRecoveryCheckpoint(
                             deps,
                             arena,
@@ -5535,7 +5510,7 @@ fn processQueuedPromptLoop(
                             semantic_attempt + 1,
                             false,
                             cause,
-                            decision.strategy,
+                            .pause,
                             effectiveRecoveryToolEvidence(
                                 preserved_tool_evidence,
                                 response_completion,
@@ -5543,59 +5518,101 @@ fn processQueuedPromptLoop(
                             ),
                             step_ctx,
                         );
-                    }
-                    const retry_deadline = try pushAutoRetryStatus(
-                        deps,
-                        semantic_attempt + 1,
-                        semantic_limit,
-                        cause,
-                        decision,
-                        diagnostic,
-                    );
-                    if (wait_for_recovery_deadline(config.cancel_flag, retry_deadline)) {
-                        std.debug.assert(pending_auto_retry_status == null);
-                        pending_auto_retry_status = auto_retry_status(
-                            semantic_attempt + 2,
-                            semantic_limit,
+                        try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+                        try finishRecoveryPaused(
+                            deps,
+                            finalization,
+                            &finish_trace,
                             cause,
-                            decision.strategy,
-                            0,
-                            null,
+                            semantic_attempt + 1,
+                            semantic_limit,
+                            recoveryRequiredAction(decision.required_action),
                             diagnostic,
                         );
-                        preserved_tool_evidence = effectiveRecoveryToolEvidence(
-                            preserved_tool_evidence,
-                            response_completion,
-                            &stream_ctx,
-                        );
-                        stream_result.deinit(arena);
-                        stream_result_set = false;
-                        semantic_attempt += 1;
-                        recovery_strategy = decision.strategy;
-                        recovery_cause = cause;
-                        retry_pacing = decision.next_pacing;
-                        reset_stream_for_next_attempt = true;
-                        continue;
-                    }
-                    if (config.cancel_flag.load(.seq_cst)) {
-                        runtime_telemetry.traceCancelObserved(step_ctx, false);
-                        try clearAutoRetryStatusIfNeeded(deps, true);
-                        try finishPendingCancelledCalls(
-                            deps,
-                            &stream_ctx.provisional_statuses,
-                            stream_ctx.alloc,
-                            arena,
-                            config,
-                            turn_id,
-                            response_completion.tool_calls,
-                            advertised_dynamic_tool_names,
-                        );
-                        try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, stream_ctx.raw_text.items, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, stream_ctx.interruptedItemIds());
-                        finish_trace.finish("interrupted");
                         return;
                     }
+                    if (decision.reserve_provider_attempt) {
+                        if (route_changed) {
+                            try persistRecoveryCheckpoint(
+                                deps,
+                                arena,
+                                job,
+                                within_turn_suffix.items,
+                                try recoveryCheckpointAssistantSource(
+                                    arena,
+                                    stop_state,
+                                    stream_ctx.raw_text.items,
+                                ),
+                                &stream_ctx,
+                                gateway_model,
+                                selected_fast_mode,
+                                route_fast_mode,
+                                semantic_limit,
+                                semantic_attempt + 1,
+                                false,
+                                cause,
+                                decision.strategy,
+                                effectiveRecoveryToolEvidence(
+                                    preserved_tool_evidence,
+                                    response_completion,
+                                    &stream_ctx,
+                                ),
+                                step_ctx,
+                            );
+                        }
+                        const retry_deadline = try pushAutoRetryStatus(
+                            deps,
+                            semantic_attempt + 1,
+                            semantic_limit,
+                            cause,
+                            decision,
+                            diagnostic,
+                        );
+                        if (wait_for_recovery_deadline(config.cancel_flag, retry_deadline)) {
+                            std.debug.assert(pending_auto_retry_status == null);
+                            pending_auto_retry_status = auto_retry_status(
+                                semantic_attempt + 2,
+                                semantic_limit,
+                                cause,
+                                decision.strategy,
+                                0,
+                                null,
+                                diagnostic,
+                            );
+                            preserved_tool_evidence = effectiveRecoveryToolEvidence(
+                                preserved_tool_evidence,
+                                response_completion,
+                                &stream_ctx,
+                            );
+                            stream_result.deinit(arena);
+                            stream_result_set = false;
+                            semantic_attempt += 1;
+                            recovery_strategy = decision.strategy;
+                            recovery_cause = cause;
+                            retry_pacing = decision.next_pacing;
+                            reset_stream_for_next_attempt = true;
+                            continue;
+                        }
+                        if (config.cancel_flag.load(.seq_cst)) {
+                            runtime_telemetry.traceCancelObserved(step_ctx, false);
+                            try clearAutoRetryStatusIfNeeded(deps, true);
+                            try finishPendingCancelledCalls(
+                                deps,
+                                &stream_ctx.provisional_statuses,
+                                stream_ctx.alloc,
+                                arena,
+                                config,
+                                turn_id,
+                                response_completion.tool_calls,
+                                advertised_dynamic_tool_names,
+                            );
+                            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, stream_ctx.raw_text.items, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, stream_ctx.interruptedItemIds());
+                            finish_trace.finish("interrupted");
+                            return;
+                        }
+                    }
                 }
-            };
+            }
 
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
 

@@ -421,6 +421,7 @@ pub const ModelRecoveryCause = enum {
     network_interrupted,
     response_interrupted,
     provider_unavailable,
+    stream_stalled,
     rate_limited,
     system_resumed,
     authentication,
@@ -455,6 +456,7 @@ pub const ModelFailureDiagnostic = struct {
             .network_interrupted => "NetworkInterrupted",
             .response_interrupted => "StreamInterrupted",
             .provider_unavailable => "provider_error",
+            .stream_stalled => "StreamStalled",
             .rate_limited => "HTTP 429",
             .system_resumed => "SystemResumed",
             .authentication => "AuthenticationExpired",
@@ -601,6 +603,7 @@ pub const RouteRecoveryStatus = struct {
             .network_interrupted => "Network interrupted",
             .response_interrupted => "Response ended early",
             .provider_unavailable => "Provider unavailable",
+            .stream_stalled => "Stream timed out",
             .rate_limited => "Rate limited",
             .system_resumed => "Mac woke from sleep",
             .authentication => "Authentication refreshed",
@@ -691,6 +694,7 @@ pub const RouteRecoveryStatus = struct {
             .network_interrupted => "Network interrupted",
             .response_interrupted => "Response ended early",
             .provider_unavailable => "Provider unavailable",
+            .stream_stalled => "Stream timed out",
             .rate_limited => "Rate limited",
             .system_resumed => "Mac woke from sleep",
             .authentication => "Authentication expired",
@@ -753,6 +757,40 @@ test "route recovery label includes a value-owned diagnostic" {
         "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · retrying request in 4s · attempt 4/10",
         copied.label(&label_buf),
     );
+}
+
+test "route recovery paused label names a stalled stream" {
+    const status = RouteRecoveryStatus{
+        .kind = .terminal_provider_error,
+        .failed_attempt = 1,
+        .attempt_limit = 10,
+        .cause = .stream_stalled,
+        .action = .paused,
+        .diagnostic = ModelFailureDiagnostic.init("codex stream stalled"),
+    };
+    var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "⚠ Stream timed out · codex stream stalled · recovery paused after 1/10 attempts",
+        status.label(&label_buf),
+    );
+    try std.testing.expect(std.mem.find(u8, status.label(&label_buf), "Provider unavailable") == null);
+}
+
+test "route recovery paused label names HTTP 504 as a provider outage" {
+    const status = RouteRecoveryStatus{
+        .kind = .terminal_provider_error,
+        .failed_attempt = 1,
+        .attempt_limit = 10,
+        .cause = .provider_unavailable,
+        .action = .paused,
+        .diagnostic = ModelFailureDiagnostic.init("HTTP 504: stream exceeded maximum duration"),
+    };
+    var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "⚠ Provider unavailable · HTTP 504: stream exceeded maximum duration · recovery paused after 1/10 attempts",
+        status.label(&label_buf),
+    );
+    try std.testing.expect(std.mem.find(u8, status.label(&label_buf), "Stream timed out") == null);
 }
 
 test "model failure diagnostic truncation is bounded and utf8 safe" {

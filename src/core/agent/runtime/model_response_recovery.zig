@@ -7,6 +7,7 @@ pub const FailureCause = enum {
     transport_interrupted,
     response_interrupted,
     provider_unavailable,
+    stream_stalled,
     rate_limited,
     system_resumed,
     authentication,
@@ -116,6 +117,13 @@ pub noinline fn decide(evidence: Evidence) Decision {
         .request_limit_reached => return .{
             .strategy = .pause,
             .required_action = .continue_later,
+        },
+        .stream_stalled => return .{
+            .strategy = .pause,
+            .required_action = if (evidence.tool == .uncertain)
+                .inspect_uncertain_tool
+            else
+                .continue_later,
         },
         else => {},
     }
@@ -447,12 +455,43 @@ test "system resume strategy uses independent retry pacing" {
     try std.testing.expectEqual(Strategy.pause, exhausted.strategy);
 }
 
+test "stream stall pauses without retrying" {
+    const stalled = decide(.{
+        .cause = .stream_stalled,
+        .delivery = .possibly_sent,
+        .attempts = .{ .consumed = 1 },
+    });
+    try std.testing.expectEqual(Strategy.pause, stalled.strategy);
+    try std.testing.expectEqual(RequiredAction.continue_later, stalled.required_action);
+    try std.testing.expect(!stalled.reserve_provider_attempt);
+
+    const uncertain = decide(.{
+        .cause = .stream_stalled,
+        .delivery = .possibly_sent,
+        .attempts = .{ .consumed = 1 },
+        .tool = .uncertain,
+    });
+    try std.testing.expectEqual(Strategy.pause, uncertain.strategy);
+    try std.testing.expectEqual(RequiredAction.inspect_uncertain_tool, uncertain.required_action);
+    try std.testing.expect(!uncertain.reserve_provider_attempt);
+
+    const cancelled_stall = decide(.{
+        .cause = .stream_stalled,
+        .delivery = .possibly_sent,
+        .attempts = .{ .consumed = 1 },
+        .cancelled = true,
+    });
+    try std.testing.expectEqual(Strategy.stop, cancelled_stall.strategy);
+    try std.testing.expectEqual(RequiredAction.none, cancelled_stall.required_action);
+}
+
 test "fast fallback is limited to replay safe provider outages" {
     try std.testing.expect(shouldDisableFastRoute(true, .provider_unavailable, true));
     try std.testing.expect(!shouldDisableFastRoute(false, .provider_unavailable, true));
     try std.testing.expect(!shouldDisableFastRoute(true, .provider_unavailable, false));
     try std.testing.expect(!shouldDisableFastRoute(true, .rate_limited, true));
     try std.testing.expect(!shouldDisableFastRoute(true, .transport_interrupted, true));
+    try std.testing.expect(!shouldDisableFastRoute(true, .stream_stalled, true));
 }
 
 test "continuation overlap removes exact repetition only" {

@@ -123,6 +123,7 @@ test "native network failure evidence excludes opaque and configuration failures
 /// (`zig/<version> (std.http)`) is never sent to the gateway.
 pub const user_agent = "fiber/" ++ build_options.app_version;
 var test_cancel_watcher_spawn_error: ?anyerror = null;
+var test_stall_shutdown_failures_remaining: std.atomic.Value(u8) = .init(0);
 
 /// Monotonic request-delivery evidence. It becomes possibly sent before the
 /// first body write so any later transport failure is treated as potentially billed.
@@ -147,6 +148,7 @@ const ConnectedRequestWatch = struct {
         timed_out,
         cancelled,
         system_resumed,
+        stream_stalled,
     };
 
     phase: std.atomic.Value(Phase) = .init(.sending),
@@ -244,7 +246,7 @@ const ConnectedRequestWatch = struct {
     fn is_active(phase: Phase) bool {
         return switch (phase) {
             .sending, .awaiting_head, .streaming => true,
-            .completed, .timed_out, .cancelled, .system_resumed => false,
+            .completed, .timed_out, .cancelled, .system_resumed, .stream_stalled => false,
         };
     }
 
@@ -253,6 +255,7 @@ const ConnectedRequestWatch = struct {
             .timed_out => error.Timeout,
             .cancelled => error.Cancelled,
             .system_resumed => error.SystemResumed,
+            .stream_stalled => error.OpenAICodexStreamStalled,
             .sending, .awaiting_head, .streaming, .completed => null,
         };
     }
@@ -373,6 +376,7 @@ const GatewayCancelWatcher = struct {
         deadline: ?std.Io.Clock.Timestamp,
         connected_watch: ?*ConnectedRequestWatch,
         stream: std.Io.net.Stream,
+        stall: ?*StreamStallWatch,
     ) void {
         var previous = SuspendClockSample.now();
         while (!done.load(.seq_cst)) {
@@ -401,6 +405,16 @@ const GatewayCancelWatcher = struct {
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                     return;
+                }
+            }
+            if (stall) |watch| {
+                if (watch.tryExpire()) {
+                    if (!shutdownStallWatch(stream)) {
+                        watch.releaseClaim();
+                    } else {
+                        if (connected_watch) |connected| _ = connected.win(.stream_stalled);
+                        return;
+                    }
                 }
             }
             if (connected_watch) |watch| {
@@ -439,12 +453,275 @@ fn suspendGapDetected(previous: SuspendClockSample, current: SuspendClockSample)
     return boot_elapsed - awake_elapsed > suspend_gap_tolerance_ns;
 }
 
+/// Awake-clock milliseconds, never a StreamStallWatch sentinel. CLOCK_MONOTONIC
+/// is milliseconds since boot and can be 0; clock_gettime failure is also 0.
+pub fn stallClockMillis() i64 {
+    const ms = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.toMilliseconds();
+    return if (ms < StreamStallWatch.min_progress_ms)
+        StreamStallWatch.min_progress_ms
+    else
+        ms;
+}
+
+fn shutdownStallWatch(stream: std.Io.net.Stream) bool {
+    if (builtin.is_test) {
+        const remaining = test_stall_shutdown_failures_remaining.load(.seq_cst);
+        if (remaining > 0) {
+            test_stall_shutdown_failures_remaining.store(remaining - 1, .seq_cst);
+            return false;
+        }
+    }
+    stream.shutdown(io_mod.getIo(), .both) catch return false;
+    return true;
+}
+
+/// Post-header idle watchdog. Timeout 0 means unarmed; arm after the response
+/// head so connect/header waits are not classified as a mid-stream stall.
+/// Sentinels sit at i64.min so a real awake-clock reading of 0 still arms.
+/// Mark and expire race through one compare-and-swap.
+pub const StreamStallWatch = struct {
+    const unarmed_ms: i64 = std.math.minInt(i64);
+    const expired_claimed_ms: i64 = std.math.minInt(i64) + 1;
+    const min_progress_ms: i64 = expired_claimed_ms + 1;
+
+    last_progress_ms: std.atomic.Value(i64) = .init(unarmed_ms),
+    stall_timeout_ms: std.atomic.Value(i64) = .init(0),
+
+    pub fn arm(self: *StreamStallWatch, timeout_ms: i64) void {
+        self.stall_timeout_ms.store(timeout_ms, .seq_cst);
+        self.last_progress_ms.store(stallClockMillis(), .seq_cst);
+    }
+
+    pub fn markProgress(self: *StreamStallWatch) void {
+        while (true) {
+            const last = self.last_progress_ms.load(.seq_cst);
+            if (isSentinel(last)) return;
+            if (self.last_progress_ms.cmpxchgWeak(
+                last,
+                stallClockMillis(),
+                .seq_cst,
+                .seq_cst,
+            )) |_| continue;
+            return;
+        }
+    }
+
+    pub fn claimedExpired(self: *const StreamStallWatch) bool {
+        return self.last_progress_ms.load(.seq_cst) == expired_claimed_ms;
+    }
+
+    pub fn isArmed(self: *const StreamStallWatch) bool {
+        return !isSentinel(self.last_progress_ms.load(.seq_cst));
+    }
+
+    fn tryExpire(self: *StreamStallWatch) bool {
+        while (true) {
+            const timeout = self.stall_timeout_ms.load(.seq_cst);
+            if (timeout <= 0) return false;
+            const last = self.last_progress_ms.load(.seq_cst);
+            if (last == expired_claimed_ms) return true;
+            if (last == unarmed_ms) return false;
+            if (!idleExpired(last, stallClockMillis(), timeout)) return false;
+            if (self.last_progress_ms.cmpxchgWeak(
+                last,
+                expired_claimed_ms,
+                .seq_cst,
+                .seq_cst,
+            )) |_| continue;
+            return true;
+        }
+    }
+
+    fn releaseClaim(self: *StreamStallWatch) void {
+        const timeout = self.stall_timeout_ms.load(.seq_cst);
+        const now = stallClockMillis();
+        const restored = now -| @max(timeout, 0);
+        const progress = if (restored < min_progress_ms) min_progress_ms else restored;
+        _ = self.last_progress_ms.cmpxchgStrong(
+            expired_claimed_ms,
+            progress,
+            .seq_cst,
+            .seq_cst,
+        );
+    }
+
+    fn expiredNow(self: *const StreamStallWatch, now_ms: i64) bool {
+        const timeout = self.stall_timeout_ms.load(.seq_cst);
+        if (timeout <= 0) return false;
+        const last = self.last_progress_ms.load(.seq_cst);
+        if (last == expired_claimed_ms) return true;
+        if (last == unarmed_ms) return false;
+        return idleExpired(last, now_ms, timeout);
+    }
+
+    pub fn expired(self: *const StreamStallWatch) bool {
+        return self.expiredNow(stallClockMillis());
+    }
+
+    fn isSentinel(ms: i64) bool {
+        return ms == unarmed_ms or ms == expired_claimed_ms;
+    }
+
+    fn idleExpired(last_progress_ms: i64, now_ms: i64, timeout_ms: i64) bool {
+        return now_ms - last_progress_ms >= timeout_ms;
+    }
+};
+
+test "stream stall watch fires when armed at clock zero" {
+    var watch: StreamStallWatch = .{};
+    watch.stall_timeout_ms.store(1, .seq_cst);
+    watch.last_progress_ms.store(0, .seq_cst);
+    try std.testing.expect(watch.expiredNow(1));
+    try std.testing.expect(watch.tryExpire());
+    try std.testing.expect(watch.claimedExpired());
+}
+
+test "stream stall watch expires on idle not total duration" {
+    var watch: StreamStallWatch = .{};
+    try std.testing.expect(!watch.expiredNow(1_000));
+    watch.last_progress_ms.store(1_000, .seq_cst);
+    watch.stall_timeout_ms.store(600_000, .seq_cst);
+    try std.testing.expect(!watch.expiredNow(1_000 + 599_999));
+    try std.testing.expect(watch.expiredNow(1_000 + 600_000));
+    watch.last_progress_ms.store(1_000 + 500_000, .seq_cst);
+    try std.testing.expect(!watch.expiredNow(1_000 + 500_000 + 50));
+}
+
+test "stream stall watch uses the monotonic awake clock" {
+    var watch: StreamStallWatch = .{};
+    watch.arm(600_000);
+    const last = watch.last_progress_ms.load(.seq_cst);
+    const awake = stallClockMillis();
+    const wall = io_mod.milliTimestamp();
+    try std.testing.expect(watch.isArmed());
+    try std.testing.expect(@abs(last - awake) < 1_000);
+    try std.testing.expect(@abs(last - wall) > 1_000);
+}
+
+test "stream stall watch progress wins against a stale expiry observation" {
+    var watch: StreamStallWatch = .{};
+    watch.arm(1);
+    io_mod.sleep(5 * std.time.ns_per_ms);
+    try std.testing.expect(watch.expired());
+    watch.markProgress();
+    try std.testing.expect(!watch.tryExpire());
+    try std.testing.expect(!watch.claimedExpired());
+}
+
+test "stream stall watch claimed expiry ignores later progress" {
+    var watch: StreamStallWatch = .{};
+    watch.arm(1);
+    io_mod.sleep(5 * std.time.ns_per_ms);
+    try std.testing.expect(watch.tryExpire());
+    try std.testing.expect(watch.claimedExpired());
+    watch.markProgress();
+    try std.testing.expect(watch.claimedExpired());
+    try std.testing.expect(watch.tryExpire());
+}
+
+test "stream stall watch cancel starvation leaves the claim unset" {
+    var pair = try testSocketPair();
+    defer pair.deinit();
+
+    var watch: StreamStallWatch = .{};
+    watch.arm(20);
+    io_mod.sleep(25 * std.time.ns_per_ms);
+    pair.watched.shutdown(io_mod.getIo(), .both) catch {};
+
+    var read_buf: [32]u8 = undefined;
+    var reader = pair.watched.reader(io_mod.getIo(), &read_buf);
+    _ = reader.interface.takeByte() catch {
+        try std.testing.expect(watch.expired());
+        try std.testing.expect(!watch.claimedExpired());
+        return;
+    };
+    return error.TestExpectedBlockedReadToFail;
+}
+
+test "stream stall watch shuts down a blocked socket" {
+    try expectBlockedSocketStall(20, 0);
+}
+
+test "stream stall watch retries a failed expiry shutdown" {
+    try expectBlockedSocketStall(20, 1);
+}
+
+const TestSocketPair = struct {
+    watched: std.Io.net.Stream,
+    peer: std.Io.net.Stream,
+
+    fn deinit(self: *TestSocketPair) void {
+        self.watched.close(io_mod.getIo());
+        self.peer.close(io_mod.getIo());
+    }
+};
+
+fn testSocketPair() !TestSocketPair {
+    var handles: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) {
+        return error.SocketPairFailed;
+    }
+    return .{
+        .watched = .{ .socket = .{ .handle = handles[0], .address = undefined } },
+        .peer = .{ .socket = .{ .handle = handles[1], .address = undefined } },
+    };
+}
+
+fn expectBlockedSocketStall(timeout_ms: i64, shutdown_failures: u8) !void {
+    var pair = try testSocketPair();
+    defer pair.deinit();
+
+    test_stall_shutdown_failures_remaining.store(shutdown_failures, .seq_cst);
+    defer test_stall_shutdown_failures_remaining.store(0, .seq_cst);
+
+    var watch: StreamStallWatch = .{};
+    var done = std.atomic.Value(bool).init(false);
+    var cancel = std.atomic.Value(bool).init(false);
+    var hang_fired = std.atomic.Value(bool).init(false);
+    const watcher = try spawnHttpCancelWatcher(&done, &cancel, pair.watched, &watch);
+    var safety_thread: ?std.Thread = null;
+    defer {
+        done.store(true, .seq_cst);
+        if (safety_thread) |thread| thread.join();
+        watcher.join();
+    }
+    const Safety = struct {
+        done: *std.atomic.Value(bool),
+        peer: std.Io.net.Stream,
+        fired: *std.atomic.Value(bool),
+        fn run(self: *@This()) void {
+            var waited: u64 = 0;
+            while (!self.done.load(.seq_cst) and waited < 5_000) {
+                io_mod.sleep(20 * std.time.ns_per_ms);
+                waited += 20;
+            }
+            if (!self.done.load(.seq_cst)) {
+                self.fired.store(true, .seq_cst);
+                self.peer.shutdown(io_mod.getIo(), .both) catch {};
+            }
+        }
+    };
+    var safety = Safety{ .done = &done, .peer = pair.peer, .fired = &hang_fired };
+    safety_thread = try std.Thread.spawn(.{}, Safety.run, .{&safety});
+    watch.arm(timeout_ms);
+
+    var read_buf: [32]u8 = undefined;
+    var reader = pair.watched.reader(io_mod.getIo(), &read_buf);
+    _ = reader.interface.takeByte() catch {
+        if (hang_fired.load(.seq_cst)) return error.TestStallWatcherDidNotShutdown;
+        try std.testing.expect(watch.claimedExpired());
+        return;
+    };
+    return error.TestExpectedBlockedReadToFail;
+}
+
 pub fn spawnHttpCancelWatcher(
     done: *std.atomic.Value(bool),
     cancel_flag: *std.atomic.Value(bool),
     stream: std.Io.net.Stream,
+    stall: ?*StreamStallWatch,
 ) !std.Thread {
-    return spawn_gateway_cancel_watcher(done, cancel_flag, null, null, null, stream);
+    return spawn_gateway_cancel_watcher(done, cancel_flag, null, null, null, stream, stall);
 }
 
 fn spawn_gateway_cancel_watcher(
@@ -454,6 +731,7 @@ fn spawn_gateway_cancel_watcher(
     deadline: ?std.Io.Clock.Timestamp,
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
+    stall: ?*StreamStallWatch,
 ) !std.Thread {
     if (builtin.is_test) {
         if (test_cancel_watcher_spawn_error) |err| return err;
@@ -465,6 +743,7 @@ fn spawn_gateway_cancel_watcher(
         deadline,
         connected_watch,
         stream,
+        stall,
     });
 }
 
@@ -498,6 +777,11 @@ test "connected request watch keeps the first terminal winner" {
     var ordinary = ConnectedRequestWatch.init(.{});
     try std.testing.expect(ordinary.finish() == null);
     try std.testing.expect(!ordinary.win(.cancelled));
+
+    var stalled = ConnectedRequestWatch.init(.{});
+    try std.testing.expect(stalled.win(.stream_stalled));
+    try std.testing.expectEqual(error.OpenAICodexStreamStalled, stalled.finish().?);
+    try std.testing.expect(!stalled.win(.cancelled));
 }
 
 test "connected request watch disarms timeout at response head" {

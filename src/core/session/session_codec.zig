@@ -4150,6 +4150,62 @@ test "recovery checkpoint round trips while legacy state stays absent" {
     try std.testing.expectEqual(@as(?RecoveryCheckpoint, null), legacy_state.recovery_checkpoint);
 }
 
+test "stream stalled recovery checkpoint round trips through the session codec" {
+    const alloc = std.testing.allocator;
+    const checkpoint = RecoveryCheckpoint{
+        .turn_id = 7,
+        .user = .{ .text = @constCast("keep going") },
+        .assistant_source = @constCast("partial stall"),
+        .cause = .stream_stalled,
+        .action = .paused,
+        .tool_state = .none,
+        .authority = .{
+            .provider = .codex,
+            .model = @constCast("gpt-5.4-mini"),
+            .credential_source = .chatgpt_subscription,
+            .credential_identity = credential_authority.derive(
+                .chatgpt_subscription,
+                "acct_1",
+            ),
+        },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 10,
+        .consumed_provider_attempts = 1,
+        .outstanding_reservation = false,
+    };
+    const state = DurableSessionState{
+        .id = @constCast("session-stall"),
+        .origin_workspace_root = @constCast("/tmp/origin"),
+        .workspace_root = @constCast("/tmp/current"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = session.ConversationLanguage.literal("en"),
+        .preferences = .{
+            .provider = .codex,
+            .model = @constCast("gpt-5.4-mini"),
+            .effort = .auto,
+            .fast_mode = false,
+        },
+        .history = &.{},
+        .recovery_checkpoint = checkpoint,
+    };
+
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    _ = try encodeState(state, &encoded.writer);
+    var source = std.Io.Reader.fixed(encoded.written());
+    var decoded = try decodeState(alloc, &source, .{});
+    defer decoded.deinit(alloc);
+
+    const restored = decoded.recovery_checkpoint.?;
+    try std.testing.expectEqual(types.ModelRecoveryCause.stream_stalled, restored.cause);
+    try std.testing.expectEqual(types.ModelRecoveryAction.paused, restored.action);
+    try std.testing.expectEqualStrings("partial stall", restored.assistant_source);
+    try std.testing.expectEqual(@as(usize, 1), restored.consumed_provider_attempts);
+    try std.testing.expect(!restored.outstanding_reservation);
+}
+
 test "session permission state round trips while legacy state stays empty" {
     const alloc = std.testing.allocator;
     const key = try session_permission_state.RuleKey.init(

@@ -24,6 +24,25 @@ const max_tool_arguments_bytes: usize = 4 * 1024 * 1024;
 const max_provider_state_bytes: usize = 4 * 1024 * 1024;
 const transfer_buffer_bytes: usize = 256 * 1024;
 const connect_timeout_ms: i64 = 30_000;
+/// Mid-stream stall patience on the Codex SSE path. Silence after headers is
+/// measured between events, not as total stream duration.
+const codex_stream_stall_timeout_ms: i64 = 600_000;
+/// Caps the refresh chain: 256 KiB of newline-free junk every (idle window - 1)
+/// would otherwise keep the stall watch alive for ~21 hours before the 32 MiB
+/// line cap fires. A single slow >256 KiB SSE line is comfortably inside this.
+const codex_stream_total_budget_ms: i64 = 30 * 60 * 1000;
+
+const CodexStallCause = enum {
+    idle,
+    budget,
+
+    fn detail(self: CodexStallCause) []const u8 {
+        return switch (self) {
+            .idle => "codex stream stalled",
+            .budget => "codex stream exceeded the 30 minute response budget",
+        };
+    }
+};
 
 const CodexLimits = struct {
     aggregate_bytes: usize = max_sse_aggregate_bytes,
@@ -32,6 +51,10 @@ const CodexLimits = struct {
     tool_identity_bytes: usize = max_tool_identity_bytes,
     tool_arguments_bytes: usize = max_tool_arguments_bytes,
     provider_state_bytes: usize = max_provider_state_bytes,
+    stall_timeout_ms: i64 = codex_stream_stall_timeout_ms,
+    total_budget_ms: i64 = codex_stream_total_budget_ms,
+    stall_watch: ?*gateway_client.StreamStallWatch = null,
+    stall_cause: ?*CodexStallCause = null,
 };
 
 pub const agent_stream_provider = stream_provider.Provider{
@@ -282,12 +305,14 @@ pub fn streamPrepared(
     );
     var http_request = opened.take();
     defer http_request.deinit();
+    var stall_watch: gateway_client.StreamStallWatch = .{};
     var cancel_watch_done = std.atomic.Value(bool).init(false);
     const cancel_watcher = if (http_request.connection) |connection|
         try gateway_client.spawnHttpCancelWatcher(
             &cancel_watch_done,
             request.cancel_flag,
             connection.stream_writer.stream,
+            &stall_watch,
         )
     else
         null;
@@ -324,7 +349,8 @@ pub fn streamPrepared(
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     const reader = response.reader(&transfer_buffer);
     var events = request.events;
-    var completion = try consumeSse(
+    var stall_cause: CodexStallCause = .idle;
+    var completion = consumeSse(
         alloc,
         reader,
         &events,
@@ -334,8 +360,19 @@ pub fn streamPrepared(
         EventBridge.toolInput,
         request.cancel_flag,
         request.content_capture_limit,
-        .{},
-    );
+        .{
+            .stall_timeout_ms = codex_stream_stall_timeout_ms,
+            .stall_watch = &stall_watch,
+            .stall_cause = &stall_cause,
+        },
+    ) catch |err| switch (err) {
+        error.OpenAICodexStreamStalled => return .{ .failed = .{
+            .kind = .stream_stalled,
+            .detail = try alloc.dupe(u8, stall_cause.detail()),
+            .ownership = .owned,
+        } },
+        else => return err,
+    };
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
             .completion = completion,
@@ -411,9 +448,9 @@ const SseReader = struct {
         self.pending_line.clearRetainingCapacity();
     }
 
-    fn next(self: *SseReader, alloc: Allocator, reader: anytype) !?[]const u8 {
+    fn next(self: *SseReader, alloc: Allocator, reader: anytype, stall: *CodexStreamStall) !?[]const u8 {
         while (true) {
-            const line = try self.readLine(alloc, reader) orelse return null;
+            const line = try self.readLine(alloc, reader, stall) orelse return null;
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0 or trimmed[0] == ':') {
                 self.release();
@@ -429,7 +466,7 @@ const SseReader = struct {
         }
     }
 
-    fn readLine(self: *SseReader, alloc: Allocator, reader: anytype) !?[]const u8 {
+    fn readLine(self: *SseReader, alloc: Allocator, reader: anytype, stall: *CodexStreamStall) !?[]const u8 {
         while (true) {
             const fragment = reader.takeDelimiter('\n') catch |err| switch (err) {
                 error.StreamTooLong => {
@@ -438,15 +475,20 @@ const SseReader = struct {
                     if (buffered.len > max_sse_line_bytes - self.pending_line.items.len) {
                         return error.OpenAICodexSseEventTooLarge;
                     }
+                    try stall.markOrExpire();
                     try self.pending_line.appendSlice(alloc, buffered);
                     reader.tossBuffered();
                     continue;
                 },
                 error.ReadFailed => return error.ReadFailed,
             } orelse {
-                if (self.pending_line.items.len > 0) return self.pending_line.items;
+                if (self.pending_line.items.len > 0) {
+                    try stall.markOrExpire();
+                    return self.pending_line.items;
+                }
                 return null;
             };
+            try stall.markOrExpire();
             if (fragment.len > max_sse_line_bytes - self.pending_line.items.len) {
                 return error.OpenAICodexSseEventTooLarge;
             }
@@ -454,6 +496,65 @@ const SseReader = struct {
             try self.pending_line.appendSlice(alloc, fragment);
             return self.pending_line.items;
         }
+    }
+};
+
+const CodexStreamStall = struct {
+    last_progress_ms: i64,
+    started_ms: i64,
+    timeout_ms: i64,
+    total_budget_ms: i64,
+    watch: ?*gateway_client.StreamStallWatch,
+    cause_out: ?*CodexStallCause = null,
+
+    fn init(
+        timeout_ms: i64,
+        total_budget_ms: i64,
+        watch: ?*gateway_client.StreamStallWatch,
+        cause_out: ?*CodexStallCause,
+    ) CodexStreamStall {
+        if (watch) |armed| armed.arm(timeout_ms);
+        var stall: CodexStreamStall = .{
+            .last_progress_ms = 0,
+            .started_ms = gateway_client.stallClockMillis(),
+            .timeout_ms = timeout_ms,
+            .total_budget_ms = total_budget_ms,
+            .watch = watch,
+            .cause_out = cause_out,
+        };
+        stall.mark();
+        return stall;
+    }
+
+    fn mark(self: *CodexStreamStall) void {
+        self.last_progress_ms = gateway_client.stallClockMillis();
+        if (self.watch) |watch| watch.markProgress();
+    }
+
+    fn markOrExpire(self: *CodexStreamStall) !void {
+        self.mark();
+        try self.failIfExpired();
+    }
+
+    fn failIfExpired(self: *const CodexStreamStall) !void {
+        const expiry = self.cause() orelse return;
+        if (self.cause_out) |slot| slot.* = expiry;
+        return error.OpenAICodexStreamStalled;
+    }
+
+    fn expired(self: *const CodexStreamStall) bool {
+        return self.cause() != null;
+    }
+
+    fn cause(self: *const CodexStreamStall) ?CodexStallCause {
+        const now = gateway_client.stallClockMillis();
+        if (self.total_budget_ms > 0 and now - self.started_ms >= self.total_budget_ms) return .budget;
+        if (self.watch) |watch| {
+            if (watch.expired()) return .idle;
+            return null;
+        }
+        if (now - self.last_progress_ms >= self.timeout_ms) return .idle;
+        return null;
     }
 };
 
@@ -488,7 +589,25 @@ fn consumeSse(
         .tool_arguments_bytes = limits.tool_arguments_bytes,
         .provider_state_bytes = limits.provider_state_bytes,
     };
-    while (try sse.next(alloc, reader)) |json_text| {
+    var stall = CodexStreamStall.init(
+        limits.stall_timeout_ms,
+        limits.total_budget_ms,
+        limits.stall_watch,
+        limits.stall_cause,
+    );
+    while (true) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        try stall.failIfExpired();
+        const json_text = sse.next(alloc, reader, &stall) catch |err| switch (err) {
+            error.ReadFailed => {
+                try stall.failIfExpired();
+                return error.ReadFailed;
+            },
+            else => return err,
+        } orelse {
+            try stall.failIfExpired();
+            break;
+        };
         defer sse.release();
         if (reducer.applyJson(
             alloc,
@@ -1021,13 +1140,516 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
     try std.testing.expectEqual(types.ProviderFinishReason.tool_calls, completion.finish_reason.?);
 }
 
-fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.ModelCompletion {
-    var reader: std.Io.Reader = .fixed(sse_text);
+test "Codex stream stall window is ten minutes of idle" {
+    try std.testing.expectEqual(@as(i64, 600_000), codex_stream_stall_timeout_ms);
+}
+
+test "Codex stream total budget is thirty minutes" {
+    try std.testing.expectEqual(@as(i64, 1_800_000), codex_stream_total_budget_ms);
+}
+
+test "Codex stall expires on idle between events not total duration" {
+    const now = gateway_client.stallClockMillis();
+    var stall = CodexStreamStall{
+        .last_progress_ms = now,
+        .started_ms = now,
+        .timeout_ms = 600_000,
+        .total_budget_ms = codex_stream_total_budget_ms,
+        .watch = null,
+    };
+    try std.testing.expect(!stall.expired());
+    stall.last_progress_ms = now - 599_999;
+    try std.testing.expect(!stall.expired());
+    stall.last_progress_ms = now - 600_000;
+    try std.testing.expect(stall.expired());
+}
+
+test "Codex stall total budget expires through idle refreshes" {
+    const now = gateway_client.stallClockMillis();
+    var stall = CodexStreamStall{
+        .last_progress_ms = now,
+        .started_ms = now - codex_stream_total_budget_ms,
+        .timeout_ms = 600_000,
+        .total_budget_ms = codex_stream_total_budget_ms,
+        .watch = null,
+    };
+    try std.testing.expect(stall.expired());
+}
+
+test "Codex stall details distinguish idle silence from the total budget" {
+    const now = gateway_client.stallClockMillis();
+    var idle = CodexStreamStall{
+        .last_progress_ms = now - 600_000,
+        .started_ms = now,
+        .timeout_ms = 600_000,
+        .total_budget_ms = codex_stream_total_budget_ms,
+        .watch = null,
+    };
+    var budget = CodexStreamStall{
+        .last_progress_ms = now,
+        .started_ms = now - codex_stream_total_budget_ms,
+        .timeout_ms = 600_000,
+        .total_budget_ms = codex_stream_total_budget_ms,
+        .watch = null,
+    };
+    try std.testing.expectEqual(CodexStallCause.idle, idle.cause().?);
+    try std.testing.expectEqual(CodexStallCause.budget, budget.cause().?);
+    try std.testing.expectEqualStrings("codex stream stalled", idle.cause().?.detail());
+    try std.testing.expectEqualStrings(
+        "codex stream exceeded the 30 minute response budget",
+        budget.cause().?.detail(),
+    );
+    try std.testing.expect(!std.mem.eql(u8, idle.cause().?.detail(), budget.cause().?.detail()));
+}
+
+const IdleAfterHeadersReader = struct {
+    interface: std.Io.Reader,
+    stall_ns: u64,
+    served_stall: bool = false,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        _ = w;
+        _ = limit;
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (!self.served_stall) {
+            self.served_stall = true;
+            io_mod.sleep(self.stall_ns);
+        }
+        return error.EndOfStream;
+    }
+};
+
+test "OpenAI Codex SSE idle after headers fails when the stall window elapses" {
+    const initial = ": connected\n\n";
+    var buf: [256]u8 = undefined;
+    @memcpy(buf[0..initial.len], initial);
+    var stalling: IdleAfterHeadersReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = IdleAfterHeadersReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = initial.len,
+        },
+        .stall_ns = 80 * std.time.ns_per_ms,
+    };
+    try expectOpenAICodexSseErrorFromReader(
+        error.OpenAICodexStreamStalled,
+        &stalling.interface,
+        .{ .stall_timeout_ms = 20 },
+    );
+}
+
+test "OpenAI Codex SSE keeps an active stream inside the stall window" {
+    const sse_text =
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const completion = try consumeOpenAICodexTestSse(sse_text, .{ .stall_timeout_ms = 20 });
+    defer freeOpenAICodexTestCompletion(completion);
+    try std.testing.expectEqualStrings("hello", completion.content.?);
+}
+
+const DelayedSseReader = struct {
+    interface: std.Io.Reader,
+    payload: []const u8,
+    delay_ns: u64,
+    delayed: bool = false,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (!self.delayed) {
+            self.delayed = true;
+            io_mod.sleep(self.delay_ns);
+        }
+        if (self.payload.len == 0) return error.EndOfStream;
+        const max = limit.toInt() orelse self.payload.len;
+        const n = @min(self.payload.len, max);
+        try w.writeAll(self.payload[0..n]);
+        self.payload = self.payload[n..];
+        return n;
+    }
+};
+
+test "OpenAI Codex SSE events reset the stall clock" {
+    const sse_text =
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    var buf: [64]u8 = undefined;
+    var delayed: DelayedSseReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = DelayedSseReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = 0,
+        },
+        .payload = sse_text,
+        .delay_ns = 80 * std.time.ns_per_ms,
+    };
+    var watch: gateway_client.StreamStallWatch = .{};
+    const completion = consumeOpenAICodexSseFromReader(
+        &delayed.interface,
+        .{ .stall_timeout_ms = 20, .stall_watch = &watch },
+    ) catch |err| {
+        try std.testing.expect(err != error.OpenAICodexStreamStalled);
+        return err;
+    };
+    defer freeOpenAICodexTestCompletion(completion);
+    try std.testing.expectEqualStrings("hello", completion.content.?);
+    try std.testing.expect(!watch.claimedExpired());
+}
+
+const PartialThenBlockReader = struct {
+    interface: std.Io.Reader,
+    delay_ns: u64,
+    served_partial: bool = false,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (!self.served_partial) {
+            self.served_partial = true;
+            io_mod.sleep(self.delay_ns);
+            const chunk = "xxxxxxxxxxxxxxxx";
+            const max = limit.toInt() orelse chunk.len;
+            const n = @min(chunk.len, max);
+            try w.writeAll(chunk[0..n]);
+            return n;
+        }
+        return error.EndOfStream;
+    }
+};
+
+test "OpenAI Codex SSE marks progress on partial frames" {
+    var buf: [8]u8 = undefined;
+    var partial: PartialThenBlockReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = PartialThenBlockReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = 0,
+        },
+        .delay_ns = 80 * std.time.ns_per_ms,
+    };
+    var watch: gateway_client.StreamStallWatch = .{};
+    const result = consumeOpenAICodexSseFromReader(
+        &partial.interface,
+        .{ .stall_timeout_ms = 20, .stall_watch = &watch },
+    );
+    if (result) |completion| {
+        freeOpenAICodexTestCompletion(completion);
+        return error.TestExpectedOpenAICodexSseError;
+    } else |err| {
+        try std.testing.expect(err != error.OpenAICodexStreamStalled);
+    }
+}
+
+const ReadFailedAfterClaimReader = struct {
+    interface: std.Io.Reader,
+    watch: *gateway_client.StreamStallWatch,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        _ = w;
+        _ = limit;
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        self.watch.last_progress_ms.store(std.math.minInt(i64) + 1, .seq_cst);
+        return error.ReadFailed;
+    }
+};
+
+test "OpenAI Codex SSE treats a claimed stall shutdown as stalled not replayable" {
+    var buf: [32]u8 = undefined;
+    var watch: gateway_client.StreamStallWatch = .{};
+    var failing: ReadFailedAfterClaimReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = ReadFailedAfterClaimReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = 0,
+        },
+        .watch = &watch,
+    };
+    try expectOpenAICodexSseErrorFromReader(
+        error.OpenAICodexStreamStalled,
+        &failing.interface,
+        .{ .stall_timeout_ms = 600_000, .stall_watch = &watch },
+    );
+    try std.testing.expect(watch.claimedExpired());
+}
+
+const PartialFrameProgressReader = struct {
+    interface: std.Io.Reader,
+    watch: *gateway_client.StreamStallWatch,
+    frame_count: usize,
+    writes: usize = 0,
+    progress_marks: usize = 0,
+    last_seen_ms: i64 = 0,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        const progress = self.watch.last_progress_ms.load(.seq_cst);
+        if (self.writes > 0 and progress > self.last_seen_ms) {
+            self.progress_marks += 1;
+        }
+        self.last_seen_ms = progress;
+        if (self.writes >= self.frame_count) return error.EndOfStream;
+        io_mod.sleep(2 * std.time.ns_per_ms);
+        const chunk = "xxxxxxxxxxxxxxxx";
+        const max = limit.toInt() orelse chunk.len;
+        const n = @min(chunk.len, max);
+        try w.writeAll(chunk[0..n]);
+        self.writes += 1;
+        return n;
+    }
+};
+
+test "OpenAI Codex SSE stall watcher interrupts a blocked socket" {
+    try expectCodexBlockedSocketStall(20);
+}
+
+test "OpenAI Codex SSE partial frames advance stall-watch progress" {
+    var buf: [8]u8 = undefined;
+    var watch: gateway_client.StreamStallWatch = .{};
+    var partial: PartialFrameProgressReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = PartialFrameProgressReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = 0,
+        },
+        .watch = &watch,
+        .frame_count = 6,
+    };
+    const result = consumeOpenAICodexSseFromReader(
+        &partial.interface,
+        .{ .stall_timeout_ms = codex_stream_stall_timeout_ms, .stall_watch = &watch },
+    );
+    if (result) |completion| {
+        freeOpenAICodexTestCompletion(completion);
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 6), partial.progress_marks);
+    try std.testing.expect(watch.isArmed());
+    try std.testing.expect(!watch.claimedExpired());
+    try std.testing.expect(!watch.expired());
+}
+
+const RefreshChainReader = struct {
+    interface: std.Io.Reader,
+    writes: usize = 0,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (self.writes >= 100) return error.EndOfStream;
+        io_mod.sleep(1 * std.time.ns_per_ms);
+        const chunk = "xxxxxxxxxxxxxxxx";
+        const max = limit.toInt() orelse chunk.len;
+        const n = @min(chunk.len, max);
+        try w.writeAll(chunk[0..n]);
+        self.writes += 1;
+        return n;
+    }
+};
+
+test "OpenAI Codex SSE total budget bounds a refresh chain" {
+    var buf: [8]u8 = undefined;
+    var refresh: RefreshChainReader = .{
+        .interface = .{
+            .vtable = &.{ .stream = RefreshChainReader.stream },
+            .buffer = &buf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    try expectOpenAICodexSseErrorFromReader(
+        error.OpenAICodexStreamStalled,
+        &refresh.interface,
+        .{
+            .stall_timeout_ms = 600_000,
+            .total_budget_ms = 10,
+        },
+    );
+    try std.testing.expect(refresh.writes > 0);
+    try std.testing.expect(refresh.writes < 50);
+}
+
+test "OpenAI Codex SSE partial frames advance a watched socket's stall progress" {
+    var pair = try CodexSocketPair.init();
+    defer pair.deinit();
+
+    var watch: gateway_client.StreamStallWatch = .{};
+    var done = std.atomic.Value(bool).init(false);
+    var cancel = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+    var frames_seen = std.atomic.Value(usize).init(0);
+    const watcher = try gateway_client.spawnHttpCancelWatcher(&done, &cancel, pair.watched, &watch);
+    var safety_thread: ?std.Thread = null;
+    defer {
+        done.store(true, .seq_cst);
+        stop.store(true, .seq_cst);
+        cancel.store(true, .seq_cst);
+        if (safety_thread) |thread| thread.join();
+        watcher.join();
+    }
+
+    const Producer = struct {
+        stream: std.Io.net.Stream,
+        watch: *gateway_client.StreamStallWatch,
+        stop: *std.atomic.Value(bool),
+        frames_seen: *std.atomic.Value(usize),
+
+        fn run(self: *@This()) void {
+            defer self.stream.shutdown(io_mod.getIo(), .both) catch {};
+            if (!waitForWatchArmed(self.watch, 5_000)) return;
+            var write_buf: [32]u8 = undefined;
+            var writer = self.stream.writer(io_mod.getIo(), &write_buf);
+            var i: usize = 0;
+            while (i < 6 and !self.stop.load(.seq_cst)) : (i += 1) {
+                io_mod.sleep(2 * std.time.ns_per_ms);
+                const before = self.watch.last_progress_ms.load(.seq_cst);
+                writer.interface.writeAll("xxxxxxxxxxxxxxxx") catch return;
+                writer.interface.flush() catch return;
+                if (!waitForWatchProgressAfter(self.watch, before, 5_000)) return;
+                _ = self.frames_seen.fetchAdd(1, .seq_cst);
+            }
+        }
+    };
+    var producer = Producer{
+        .stream = pair.peer,
+        .watch = &watch,
+        .stop = &stop,
+        .frames_seen = &frames_seen,
+    };
+    const producer_thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+    defer producer_thread.join();
+
+    const Safety = struct {
+        done: *std.atomic.Value(bool),
+        cancel: *std.atomic.Value(bool),
+
+        fn run(self: *@This()) void {
+            var waited: u64 = 0;
+            while (!self.done.load(.seq_cst) and waited < 10_000) {
+                io_mod.sleep(20 * std.time.ns_per_ms);
+                waited += 20;
+            }
+            if (!self.done.load(.seq_cst)) self.cancel.store(true, .seq_cst);
+        }
+    };
+    var safety = Safety{ .done = &done, .cancel = &cancel };
+    safety_thread = try std.Thread.spawn(.{}, Safety.run, .{&safety});
+
+    var read_buf: [8]u8 = undefined;
+    var stream_reader = pair.watched.reader(io_mod.getIo(), &read_buf);
+    const result = consumeOpenAICodexSseFromReader(
+        &stream_reader.interface,
+        .{ .stall_timeout_ms = codex_stream_stall_timeout_ms, .stall_watch = &watch },
+    );
+    if (result) |completion| {
+        freeOpenAICodexTestCompletion(completion);
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 6), frames_seen.load(.seq_cst));
+    try std.testing.expect(watch.isArmed());
+    try std.testing.expect(!watch.claimedExpired());
+    try std.testing.expect(!watch.expired());
+}
+
+const CodexSocketPair = struct {
+    watched: std.Io.net.Stream,
+    peer: std.Io.net.Stream,
+
+    fn init() !CodexSocketPair {
+        var handles: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) {
+            return error.SocketPairFailed;
+        }
+        return .{
+            .watched = .{ .socket = .{ .handle = handles[0], .address = undefined } },
+            .peer = .{ .socket = .{ .handle = handles[1], .address = undefined } },
+        };
+    }
+
+    fn deinit(self: *CodexSocketPair) void {
+        self.watched.close(io_mod.getIo());
+        self.peer.close(io_mod.getIo());
+    }
+};
+
+fn expectCodexBlockedSocketStall(timeout_ms: i64) !void {
+    var pair = try CodexSocketPair.init();
+    defer pair.deinit();
+
+    var watch: gateway_client.StreamStallWatch = .{};
+    var done = std.atomic.Value(bool).init(false);
+    var cancel = std.atomic.Value(bool).init(false);
+    var hang_fired = std.atomic.Value(bool).init(false);
+    const watcher = try gateway_client.spawnHttpCancelWatcher(&done, &cancel, pair.watched, &watch);
+    var safety_thread: ?std.Thread = null;
+    defer {
+        done.store(true, .seq_cst);
+        if (safety_thread) |thread| thread.join();
+        watcher.join();
+    }
+
+    const Safety = struct {
+        done: *std.atomic.Value(bool),
+        peer: std.Io.net.Stream,
+        fired: *std.atomic.Value(bool),
+
+        fn run(self: *@This()) void {
+            var waited: u64 = 0;
+            while (!self.done.load(.seq_cst) and waited < 5_000) {
+                io_mod.sleep(20 * std.time.ns_per_ms);
+                waited += 20;
+            }
+            if (!self.done.load(.seq_cst)) {
+                self.fired.store(true, .seq_cst);
+                self.peer.shutdown(io_mod.getIo(), .both) catch {};
+            }
+        }
+    };
+    var safety = Safety{ .done = &done, .peer = pair.peer, .fired = &hang_fired };
+    safety_thread = try std.Thread.spawn(.{}, Safety.run, .{&safety});
+
+    var read_buf: [32]u8 = undefined;
+    var stream_reader = pair.watched.reader(io_mod.getIo(), &read_buf);
+    try expectOpenAICodexSseErrorFromReader(
+        error.OpenAICodexStreamStalled,
+        &stream_reader.interface,
+        .{ .stall_timeout_ms = timeout_ms, .stall_watch = &watch },
+    );
+    if (hang_fired.load(.seq_cst)) return error.TestStallWatcherDidNotShutdown;
+    try std.testing.expect(watch.claimedExpired());
+}
+
+fn waitForWatchArmed(watch: *gateway_client.StreamStallWatch, timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (waited < timeout_ms) {
+        if (watch.isArmed()) return true;
+        io_mod.sleep(1 * std.time.ns_per_ms);
+        waited += 1;
+    }
+    return watch.isArmed();
+}
+
+fn waitForWatchProgressAfter(
+    watch: *gateway_client.StreamStallWatch,
+    before_ms: i64,
+    timeout_ms: u64,
+) bool {
+    var waited: u64 = 0;
+    while (waited < timeout_ms) {
+        const last = watch.last_progress_ms.load(.seq_cst);
+        if (last > before_ms) return true;
+        if (!watch.isArmed()) return false;
+        io_mod.sleep(1 * std.time.ns_per_ms);
+        waited += 1;
+    }
+    return watch.last_progress_ms.load(.seq_cst) > before_ms;
+}
+
+fn consumeOpenAICodexSseFromReader(reader: *std.Io.Reader, limits: CodexLimits) !types.ModelCompletion {
     var cancelled = std.atomic.Value(bool).init(false);
     var callback_context: u8 = 0;
     return consumeSse(
         std.testing.allocator,
-        &reader,
+        reader,
         &callback_context,
         struct {
             fn ignore(_: *anyopaque, _: []const u8, _: []const u8, _: ?i64) void {}
@@ -1041,6 +1663,11 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
     );
 }
 
+fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.ModelCompletion {
+    var reader: std.Io.Reader = .fixed(sse_text);
+    return consumeOpenAICodexSseFromReader(&reader, limits);
+}
+
 fn freeOpenAICodexTestCompletion(completion: types.ModelCompletion) void {
     if (completion.content) |value| std.testing.allocator.free(@constCast(value));
     if (completion.message_item_id) |value| std.testing.allocator.free(@constCast(value));
@@ -1052,7 +1679,12 @@ fn freeOpenAICodexTestCompletion(completion: types.ModelCompletion) void {
 }
 
 fn expectOpenAICodexSseError(expected: anyerror, sse_text: []const u8, limits: CodexLimits) !void {
-    const result = consumeOpenAICodexTestSse(sse_text, limits);
+    var reader: std.Io.Reader = .fixed(sse_text);
+    try expectOpenAICodexSseErrorFromReader(expected, &reader, limits);
+}
+
+fn expectOpenAICodexSseErrorFromReader(expected: anyerror, reader: *std.Io.Reader, limits: CodexLimits) !void {
+    const result = consumeOpenAICodexSseFromReader(reader, limits);
     if (result) |completion| {
         freeOpenAICodexTestCompletion(completion);
         return error.TestExpectedOpenAICodexSseError;

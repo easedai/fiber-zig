@@ -147,6 +147,7 @@ fn failureMetricCode(kind: agent_stream_provider.FailureKind) u16 {
         .bad_gateway => 502,
         .unavailable => 503,
         .gateway_timeout => 504,
+        .stream_stalled => 408,
         .provider_error => 520,
     };
 }

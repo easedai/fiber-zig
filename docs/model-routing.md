@@ -184,3 +184,15 @@ for that behavior: `max_tokens_field` (`"max_tokens"` for servers that
 predate `max_completion_tokens`), `supports_store` (false for servers
 without persistent responses), and `supports_strict_mode` (false for
 servers that reject the `strict` tool-schema marker).
+
+## Codex stream windows (#384)
+
+After response headers, the Codex SSE path bounds two clocks. Neither is
+configurable. Both fail the turn as `stream_stalled` and pause recovery
+instead of hanging or auto-replaying.
+
+* **Idle stall (10 minutes).** Silence between events, including partial
+  frames. The user sees `Stream timed out · codex stream stalled`.
+* **Total budget (30 minutes).** Wall time from the first post-header
+  byte, even while the stream keeps emitting. The user sees
+  `Stream timed out · codex stream exceeded the 30 minute response budget`.
