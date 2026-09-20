@@ -293,7 +293,6 @@ pub fn Runtime(comptime App: type) type {
                             app.input_runtime.vertical_navigation.reset();
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
-                                !app.stream.active and
                                 try completion_rt.stepBackModelPicker(app))
                             {
                                 app.shell.render_requests.request(.footer);
@@ -1406,24 +1405,26 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, 1) or cycleSkillsMenuSource(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (!app.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
+                    } else if (!completion_rt.queueReviewOwnsComposer(app) and
+                        picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state))
+                    {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
                         }
                         app.shell.render_requests.request(.footer);
-                    } else if (!commandSkillsMenuActive(app) and completion_rt.hasModelQuery(app)) {
-                        // Mid-turn: list is hidden — do not autocomplete a hidden index.
-                        if (!app.stream.active) {
-                            try completion_rt.autocompleteModelPickerSelection(app);
-                        }
+                    } else if (!commandSkillsMenuActive(app) and completion_rt.modelPickerOwnsSurface(app)) {
+                        try completion_rt.autocompleteModelPickerSelection(app);
                     } else if (completion_rt.visibleInlineCompletion(app) != null) {
                         if ((try completion_rt.autocompleteInlineCompletion(app, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
                         }
                         app.shell.render_requests.request(.footer);
-                    } else if (!(app.stream.active and app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state))) {
+                    } else if (!(app.stream.active and
+                        app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state) and
+                        !completion_rt.queueReviewOwnsComposer(app)))
+                    {
                         const count = completion_rt.visibleSlashCompletionCount(app);
                         if (count > 0) {
                             const items = app.input_runtime.edit_state.input.items;
@@ -1451,7 +1452,7 @@ pub fn Runtime(comptime App: type) type {
                     dismissMentionSkillsMenuForSpace(app);
                     if (app.input_runtime.edit_state.selectionRange() == null and
                         !commandSkillsMenuActive(app) and
-                        completion_rt.hasModelQuery(app))
+                        completion_rt.modelPickerOwnsSurface(app))
                     {
                         if (try completion_rt.advanceModelPickerOnSpace(app)) {
                             app.shell.render_requests.request(.footer);
@@ -1488,36 +1489,32 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
-                    if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
+                    if (!completion_rt.queueReviewOwnsComposer(app) and
+                        picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state))
+                    {
                         try openModelBrowseCatalog(app);
                         return;
                     }
-                    if (completion_rt.hasModelQuery(app)) {
-                        if (app.stream.active) {
-                            if (try submitExplicitModelSelection(
-                                app,
-                                resolveExplicitModelSelection(app, app.input_runtime.edit_state.input.items),
-                            )) return;
-                            try app.writeDomainNotice(.{
-                                .topic = "model",
-                                .tone = .neutral,
-                                .body = "Complete the model selection for the next turn: /model <id> <effort> [normal|fast].",
-                            }, true);
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
+                    if (completion_rt.modelPickerOwnsSurface(app)) {
                         if (try completion_rt.submitModelPicker(app)) return;
                     }
-                    if (try submitExplicitModelSelection(
+                    const model_selection = resolveExplicitModelSelection(
                         app,
-                        resolveExplicitModelSelection(app, app.input_runtime.edit_state.input.items),
-                    )) return;
+                        app.input_runtime.edit_state.input.items,
+                    );
+                    if (try submitExplicitModelSelection(app, model_selection)) return;
+                    const queued_model_slash = model_selection == .none and
+                        app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state) and
+                        completion_rt.queueReviewOwnsComposer(app);
                     if (app.input_runtime.lineContinuationState().replaceBackslashBeforeCursorWithNewline(app.alloc)) {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
                     debug_trace.logf("input", "submit requested stream_active={s} queued={d} input_bytes={d}", .{ if (app.stream.active) "true" else "false", app.worker.queuedPromptCount(), app.input_runtime.edit_state.input.items.len });
                     try submit_rt.submit(app, max_prompt_history);
+                    if (queued_model_slash and app.input_runtime.edit_state.input.items.len == 0) {
+                        try closeQueuedReviewPreservingPrompt(app);
+                    }
                 },
                 else => {
                     if (composer_shortcut) |action| {
@@ -2625,8 +2622,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn nonSlashPickerOwnsEnter(app: *App) bool {
             if (completion_rt.filePickerOwnsSurface(app)) return true;
-            // Bare `/model` and `/model …` own Enter over slash/skill bind. Mid-turn
-            // commit is gated separately when the model list stays hidden.
+            // Bare `/model` and `/model …` own Enter over slash/skill bind.
             if (app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state)) return true;
             if (comptime @hasField(App, "stream")) {
                 if (app.stream.active) return false;
@@ -2672,10 +2668,21 @@ pub fn Runtime(comptime App: type) type {
                         .session,
                     );
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    try closeQueuedReviewPreservingPrompt(app);
                 },
             }
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        fn closeQueuedReviewPreservingPrompt(app: *App) !void {
+            if (comptime !@hasField(App, "queued_prompt_review")) return;
+            if (!app.queued_prompt_review.visible) return;
+            // The /model text is a command, not a replacement for the queued
+            // prompt. Drop the dirty editor so hide restores the last stashed
+            // (or original) queued message.
+            app.queued_prompt_review.selected_dirty = false;
+            _ = try queue_rt.hideVisibleDraft(app);
         }
 
         fn bindSelectedSlashSkill(app: *App, selected_index: usize) !bool {
@@ -3297,7 +3304,7 @@ const RoutingWorker = struct {
     synced_permission_mode: ?types.PermissionMode = null,
     permission_mode_sync_count: usize = 0,
 
-    pub fn queuePreview(_: *RoutingWorker, _: []u8) @import("../agent/worker_runtime.zig").QueuePreview {
+    pub fn queuePreview(_: *RoutingWorker) @import("../agent/worker_runtime.zig").QueuePreview {
         return .{};
     }
 
@@ -3393,6 +3400,50 @@ const RoutingWorker = struct {
     pub fn syncQueuedPromptFastMode(_: *RoutingWorker, _: bool) void {}
 
     pub fn syncQueuedPromptEffort(_: *RoutingWorker, _: types.ReasoningEffort) void {}
+
+    pub fn requestCancelWithQueueReview(self: *RoutingWorker) bool {
+        self.requestCancel();
+        return false;
+    }
+
+    pub fn beginQueueReview(_: *RoutingWorker, _: worker_runtime.QueueReviewReason) bool {
+        return false;
+    }
+
+    pub fn queueReviewReason(_: *const RoutingWorker) ?worker_runtime.QueueReviewReason {
+        return null;
+    }
+
+    pub fn resumeQueueReview(_: *RoutingWorker) bool {
+        return false;
+    }
+
+    pub fn snapshotQueuedPromptDrafts(_: *RoutingWorker, _: std.mem.Allocator) ![]worker_runtime.QueuedPromptDraft {
+        return &.{};
+    }
+
+    pub fn deleteQueuedPromptDraft(
+        _: *RoutingWorker,
+        _: std.mem.Allocator,
+        _: u64,
+        _: []const types.ImageAttachment,
+    ) bool {
+        return false;
+    }
+
+    pub fn replaceQueuedPromptDrafts(
+        _: *RoutingWorker,
+        _: std.mem.Allocator,
+        _: []const worker_runtime.QueuedPromptDraft,
+    ) !bool {
+        return true;
+    }
+
+    pub fn clearQueuedPrompts(
+        _: *RoutingWorker,
+        _: std.mem.Allocator,
+        _: []const types.ImageAttachment,
+    ) void {}
 };
 
 const RoutingPacer = struct {
@@ -3510,6 +3561,7 @@ const RoutingFakeApp = struct {
     permission_engine: permissions.PermissionEngine = .{},
     upgrader: RoutingUpgradeStatus = .{},
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+    queued_prompt_review: input_queue_runtime.State = .{},
     next_image_id_counter: usize = 1,
     selected_model: std.ArrayList(u8) = .empty,
     workspace_root: []const u8 = "",
@@ -3609,6 +3661,7 @@ const RoutingFakeApp = struct {
         self.auth.deinit(self.alloc);
         self.approval_prompt.deinit(self.alloc);
         self.question_prompt.deinit(self.alloc);
+        self.queued_prompt_review.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -5600,6 +5653,38 @@ test "app_input_runtime stream Escape dismisses the visible slash picker before 
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
+test "app_input_runtime stream Escape dismisses the file picker before cancelling" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }};
+    try app.input_runtime.textReplacementState().replace(alloc, "@src");
+    app.stream.active = true;
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, true, 1);
+
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.file));
+    try std.testing.expect(app.stream.active);
+    try std.testing.expect(!app.worker.cancel_requested);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "app_input_runtime stream Escape dismisses the model picker before cancelling" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_completion_values = &.{"provider/plain-model"};
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/plain");
+    app.stream.active = true;
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, true, 1);
+
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.model));
+    try std.testing.expect(app.stream.active);
+    try std.testing.expect(!app.worker.cancel_requested);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
 test "app_input_runtime model catalog owns search navigation and provider tabs" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -6021,6 +6106,23 @@ test "explicit model selection parser accepts complete picker syntax" {
     try std.testing.expect(selection.has_fast_mode_token);
 }
 
+test "explicit model selection parser treats a model prefix without effort as none" {
+    try std.testing.expect(parseExplicitModelSelection("/model provider/queued-hidden") == .none);
+    try std.testing.expect(parseExplicitModelSelection("/model provider/queued-hidden-model") == .none);
+    try std.testing.expect(parseExplicitModelSelection("/model") == .none);
+}
+
+test "explicit model selection parser accepts model id and default effort" {
+    const selection = switch (parseExplicitModelSelection("/model openai/gpt-5 auto")) {
+        .selection => |selection| selection,
+        else => return error.TestExpectedEqual,
+    };
+    try std.testing.expectEqualStrings("openai/gpt-5", selection.model);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, selection.effort);
+    try std.testing.expect(!selection.fast_mode);
+    try std.testing.expect(!selection.has_fast_mode_token);
+}
+
 test "explicit model selection semantic validation uses resolved capabilities" {
     const high_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     const xhigh_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
@@ -6242,21 +6344,353 @@ test "active stream Enter commits a complete model choice for the next turn" {
     );
 }
 
-test "active stream Enter explains an incomplete hidden model choice" {
+test "queued review Enter applies a complete model choice for the next turn" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-5";
+    const queued = "QUEUED_MODEL_DRAFT";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, queued);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " auto");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.stream.active);
+    try std.testing.expect(!app.queued_prompt_review.visible);
+    try std.testing.expect(!app.queued_prompt_review.selected_dirty);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.prompt);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqualStrings(
+        "Next turn will use " ++ model ++ " for this session",
+        app.notice_body.items,
+    );
+}
+
+test "queued review Enter falls through incomplete /model to the slash command" {
+    const alloc = std.testing.allocator;
+    const queued = "QUEUED_MODEL_PREFIX_DRAFT";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, queued);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try std.testing.expect(parseExplicitModelSelection(app.input_runtime.edit_state.input.items) == .none);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.stream.active);
+    try std.testing.expect(!app.queued_prompt_review.visible);
+    try std.testing.expect(!app.queued_prompt_review.selected_dirty);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.prompt);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/model provider/queued-hidden", app.last_command.?);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "queued review edits model-shaped text with ordinary keys" {
+    const alloc = std.testing.allocator;
+    const model = "provider/queued-hidden-model";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_completion_values = &.{model};
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, "QUEUED_MODEL_KEYS");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqualStrings("/model provider/queued-hidden", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerOwnsSurface(&app));
+
+    try feedRoutingBytes(&app, " x");
+    try std.testing.expectEqualStrings("/model provider/queued-hidden x", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 127, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 127, 4096, 100);
+    try std.testing.expectEqualStrings("/model provider/queued-hidden", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expect(!app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state));
+
+    try feedRoutingBytes(&app, "hello");
+    try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state));
+    try std.testing.expect(app.queued_prompt_review.visible);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    try std.testing.expect(app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state));
+    try std.testing.expect(app.queued_prompt_review.visible);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expect(app.worker.cancel_requested);
+    try std.testing.expectEqualStrings("/model provider/queued-hidden", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review Escape hides a model-shaped editor without applying it" {
+    const alloc = std.testing.allocator;
+    const queued = "QUEUED_MODEL_ESCAPE";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, queued);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, true, 1);
+
+    try std.testing.expect(!app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.prompt);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.reviewInput());
+    try std.testing.expect(!app.queued_prompt_review.entries[0].dirty);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expect(!app.worker.cancel_requested);
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .up, -1);
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings(queued, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.reviewInput());
+}
+
+test "queued review Up and Down do not drive the hidden model picker" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
+    app.model_completion_values = &.{ "provider/first-model", "provider/second-model" };
+    app.stream.active = true;
+    const entries = try alloc.alloc(input_queue_runtime.ReviewEntry, 2);
+    entries[0] = try queuedReviewEntry(alloc, 1, "OLDER_QUEUE");
+    entries[1] = try queuedReviewEntry(alloc, 2, "NEWER_QUEUE");
+    app.queued_prompt_review = .{
+        .entries = entries,
+        .selected_index = 1,
+        .reason = .manual,
+        .visible = true,
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    app.queued_prompt_review.selected_dirty = true;
 
-    try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt");
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .up, -1);
+
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqual(@as(?usize, 0), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqualStrings("OLDER_QUEUE", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
+
+    try std.testing.expectEqualStrings(
+        "NEWER_QUEUE",
+        app.queued_prompt_review.entries[1].draft.reviewInput(),
+    );
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqualStrings("NEWER_QUEUE", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("NEWER_QUEUE", app.queued_prompt_review.entries[1].draft.reviewInput());
+    try std.testing.expect(!app.queued_prompt_review.entries[1].dirty);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
+}
+
+test "queued review Down hides a model-shaped editor and restores it on reopen" {
+    const alloc = std.testing.allocator;
+    const queued = "QUEUED_MODEL_DOWN";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, queued);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+
+    try std.testing.expect(!app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.reviewInput());
+    try std.testing.expect(!app.queued_prompt_review.entries[0].dirty);
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .up, -1);
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings(queued, app.input_runtime.edit_state.input.items);
+}
+
+test "queued review bare /model arrows navigate the queue" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_completion_values = &.{ "provider/first-model", "provider/second-model" };
+    app.stream.active = true;
+    const entries = try alloc.alloc(input_queue_runtime.ReviewEntry, 2);
+    entries[0] = try queuedReviewEntry(alloc, 1, "OLDER_BARE_MODEL");
+    entries[1] = try queuedReviewEntry(alloc, 2, "NEWER_BARE_MODEL");
+    app.queued_prompt_review = .{
+        .entries = entries,
+        .selected_index = 1,
+        .reason = .manual,
+        .visible = true,
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "/model");
+    try std.testing.expect(picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state));
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerOwnsSurface(&app));
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .up, -1);
+    try std.testing.expectEqual(@as(?usize, 0), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqualStrings("OLDER_BARE_MODEL", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqualStrings("NEWER_BARE_MODEL", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review Ctrl+S does not stick a model picker save-default mark" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_completion_values = &.{"provider/queued-hidden"};
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, "QUEUED_CTRL_S");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 19, 4096, 100);
+
+    try std.testing.expect(!app.input_runtime.picker.model_picker_save_default);
+    try std.testing.expectEqualStrings("/model provider/queued-hidden", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "queued review Ctrl+C keeps a file-shaped draft and cancels the turn" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }};
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, "QUEUED_FILE_DRAFT");
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/mai");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+
+    try std.testing.expect(app.worker.cancel_requested);
+    try std.testing.expectEqualStrings("Review @src/mai", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+}
+
+test "queued review file-shaped Tab Space and arrows keep the file picker" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &.{
+        .{ .path = "src/main.zig", .kind = .file },
+        .{ .path = "src/other.zig", .kind = .file },
+    };
+    app.stream.active = true;
+    const entries = try alloc.alloc(input_queue_runtime.ReviewEntry, 2);
+    entries[0] = try queuedReviewEntry(alloc, 1, "OLDER_FILE_QUEUE");
+    entries[1] = try queuedReviewEntry(alloc, 2, "NEWER_FILE_QUEUE");
+    app.queued_prompt_review = .{
+        .entries = entries,
+        .selected_index = 1,
+        .reason = .manual,
+        .visible = true,
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/");
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.file_completion_index);
+    try std.testing.expectEqualStrings("Review @src/", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .up, -1);
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.file_completion_index);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, ' ', 4096, 100);
+    try std.testing.expectEqualStrings("Review @src/ ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 127, 4096, 100);
+    try std.testing.expectEqualStrings("Review @src/", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqualStrings("Review @src/main.zig ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, 1), app.queued_prompt_review.selected_index);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+}
+
+test "queued review invalid complete /model keeps the editor open" {
+    const alloc = std.testing.allocator;
+    const queued = "QUEUED_INVALID_MODEL";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try openQueuedReviewForRouting(&app, queued);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5 auto normal");
+    app.queued_prompt_review.selected_dirty = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings("/model openai/gpt-5 auto normal", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(queued, app.queued_prompt_review.entries[0].draft.prompt);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expect(std.mem.find(u8, app.notice_body.items, "Invalid /model selection") != null);
+}
+
+test "active stream Enter submits an already complete file path" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }};
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/main.zig");
     app.stream.active = true;
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
 
     try std.testing.expect(app.stream.active);
-    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
-    try std.testing.expectEqualStrings("/model openai/gpt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("Review @src/main.zig", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "active stream Enter selects the visible model choice" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const model = "provider/plain-model";
+    app.model_completion_values = &.{model};
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/plain");
+    app.stream.active = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.stream.active);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings(
-        "Complete the model selection for the next turn: /model <id> <effort> [normal|fast].",
+        "Next turn will use " ++ model ++ " for this session",
         app.notice_body.items,
     );
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -6435,46 +6869,28 @@ test "app_input_runtime bare model Tab keeps current selection beyond completion
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
 
-test "app_input_runtime stream model-shaped keys stay model-owned" {
+test "app_input_runtime stream model picker opens navigates and selects" {
     const alloc = std.testing.allocator;
-    const skills = [_]skill_runtime.Skill{.{
-        .name = "model-helper",
-        .description = "model helper",
-        .path = "/tmp/model-helper/SKILL.md",
-        .source = .global_fiber,
-    }};
-    const completions = [_][]const u8{"xai/grok-build-1"};
-    const cases = [_]struct {
-        input: []const u8,
-        byte: u8,
-        expect_input: []const u8,
-        expect_catalog: bool = false,
-    }{
-        .{ .input = "/model ", .byte = '\r', .expect_input = "/model " },
-        .{ .input = "/model", .byte = '\r', .expect_input = "", .expect_catalog = true },
-        .{ .input = "/model", .byte = '\t', .expect_input = "/model" },
-        .{ .input = "/model ", .byte = '\t', .expect_input = "/model " },
+    const models = [_][]const u8{
+        "provider/first-model",
+        "provider/second-model",
     };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.model_completion_values = &models;
+    app.stream.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    for (cases) |case| {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.skills.items = @constCast(&skills);
-        app.model_completion_values = &completions;
-        app.selected_model.clearRetainingCapacity();
-        try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.7");
-        app.stream.active = true;
-        try app.input_runtime.textReplacementState().replace(alloc, case.input);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, case.byte, 4096, 100);
-
-        try std.testing.expectEqualStrings(case.expect_input, app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
-        try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", app.selected_model.items);
-        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
-        try std.testing.expectEqual(case.expect_catalog, app.model_cache.menu.active);
-    }
+    try std.testing.expect(app.stream.active);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqualStrings(models[1], app.selected_model.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
 test "app_input_runtime Enter submits a dismissed slash skill query as text" {
@@ -6764,6 +7180,20 @@ test "app_input_runtime consumes file search errors without stale insertion" {
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
+test "app_input_runtime stream exact quoted file match closes the quote on Enter" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    app.file_completion_values = &.{.{ .path = "space dir/item.txt", .kind = .file }};
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @\"space dir/item.txt");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expectEqualStrings("Review @\"space dir/item.txt\" ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
 test "app_input_runtime file query without a selection submits as ordinary prompt text" {
     const alloc = std.testing.allocator;
     const states = [_]struct { loading: bool, failed: bool }{
@@ -6801,6 +7231,37 @@ test "app_input_runtime dismissed file query submits as ordinary prompt text" {
 
     try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
     try std.testing.expectEqualStrings("@not-present", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "active stream Enter on a stale file selection queues the composer text" {
+    const alloc = std.testing.allocator;
+    const completions = [_]file_index.Candidate{.{ .path = "deleted.txt", .kind = .file }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &completions;
+    app.file_completion_current = false;
+    app.stream.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "@deleted");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("@deleted", app.submitted_prompt[0..app.submitted_prompt_len]);
+}
+
+test "active stream Enter on a file search error queues the composer text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &.{.{ .path = "stale.txt", .kind = .file }};
+    app.file_completion_error = error.NoSpaceLeft;
+    app.stream.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "@stale");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("@stale", app.submitted_prompt[0..app.submitted_prompt_len]);
 }
 
 test "app_input_runtime stale file selection is rejected and refreshed" {
@@ -6852,7 +7313,27 @@ test "app_input_runtime stale Tab selection requests a footer repaint" {
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
-test "app_input_runtime terminated file tokens submit while streaming queries stay local" {
+test "app_input_runtime stream file picker navigates and selects without submitting" {
+    const alloc = std.testing.allocator;
+    const completions = [_]file_index.Candidate{
+        .{ .path = "first.txt", .kind = .file },
+        .{ .path = "second.txt", .kind = .file },
+    };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &completions;
+    app.stream.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "@file");
+
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, .down, 1);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.stream.active);
+    try std.testing.expectEqualStrings("@second.txt ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
+test "app_input_runtime terminated and unmatched file tokens submit as prompt text" {
     const alloc = std.testing.allocator;
 
     {
@@ -6869,7 +7350,7 @@ test "app_input_runtime terminated file tokens submit while streaming queries st
         defer app.deinit();
         app.stream.active = true;
         try app.input_runtime.textReplacementState().replace(alloc, "@queued");
-        try std.testing.expect(!Runtime(RoutingFakeApp).nonSlashPickerOwnsEnter(&app));
+        try std.testing.expect(Runtime(RoutingFakeApp).nonSlashPickerOwnsEnter(&app));
         try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
@@ -8140,6 +8621,26 @@ fn feedRoutingBytesWithLimit(app: *RoutingFakeApp, bytes: []const u8, max_input_
         app,
         paste_framing.InputLimits.single(max_input_len),
     );
+}
+
+fn queuedReviewEntry(alloc: std.mem.Allocator, turn_id: u64, prompt: []const u8) !input_queue_runtime.ReviewEntry {
+    return .{ .draft = .{
+        .turn_id = turn_id,
+        .prompt = try alloc.dupe(u8, prompt),
+        .images = &.{},
+        .skill_display_spans = &.{},
+    } };
+}
+
+fn openQueuedReviewForRouting(app: *RoutingFakeApp, prompt: []const u8) !void {
+    const entries = try app.alloc.alloc(input_queue_runtime.ReviewEntry, 1);
+    entries[0] = try queuedReviewEntry(app.alloc, 1, prompt);
+    app.queued_prompt_review = .{
+        .entries = entries,
+        .selected_index = 0,
+        .reason = .manual,
+        .visible = true,
+    };
 }
 
 fn primeComposerHistoryForTest(comptime App: type, app: *App, draft: []const u8) !void {

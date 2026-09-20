@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FIBER_BIN, REPO_ROOT } from "./eval-helpers";
 import {
   chatGptAccessToken,
@@ -1610,6 +1610,96 @@ async function launchRouteRecoveryTui(
   return { queuedGateway, stderrPath };
 }
 
+const HELD_PICKER_DONE = "HELD_PICKER_TURN_COMPLETED";
+const HELD_PICKER_MODEL = "held-turn-model";
+const HELD_NAV_MODEL_ALPHA = "held-nav-alpha";
+const HELD_NAV_MODEL_BETA = "held-nav-beta";
+
+function heldPickerResponse(hold: HoldState): Response {
+  return heldCodexResponse(hold, [], [
+    { type: "text-delta", id: "held_picker", delta: `${HELD_PICKER_DONE}\n` },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 4 }, outputTokens: { total: 2 } },
+    },
+  ]);
+}
+
+async function launchHeldPickerTurn(options: {
+  prefix: string;
+  files?: Record<string, string>;
+  trace?: boolean;
+  models?: Array<{ id: string }>;
+}): Promise<{
+  hold: HoldState;
+  gateway: ReturnType<typeof startCodexQueue>;
+  stderrPath: string;
+  tracePath: string;
+}> {
+  root = realpathSync(mkdtempSync(join(tmpdir(), options.prefix)));
+  const home = join(root, "home");
+  const workspacePath = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  const tracePath = join(root, "trace.log");
+  mkdirSync(join(home, ".fiber"), { recursive: true });
+  mkdirSync(workspacePath, { recursive: true });
+  writeFileSync(join(home, ".fiber", "settings.json"), "{}");
+  for (const [relative, contents] of Object.entries(options.files ?? {})) {
+    const full = join(workspacePath, relative);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, contents);
+  }
+  const workspace = realpathSync(workspacePath);
+  const hold: HoldState = { started: false, cancelled: false };
+  const queuedGateway = startCodexQueue(
+    [() => heldPickerResponse(hold)],
+    { models: options.models ?? [{ id: HELD_PICKER_MODEL }] },
+  );
+  gateway = queuedGateway;
+  session = await TmuxSession.create({
+    cwd: workspace,
+    stderrPath,
+    width: 100,
+    height: 28,
+    env: seededFakeCodexEnv(home, queuedGateway, {
+      FIBER_MODEL: MODEL,
+      ...(options.trace
+        ? {
+          FIBER_TRACE_LOG: tracePath,
+          FIBER_TRACE_SCOPES: "input,prompt,gateway",
+        }
+        : {}),
+    }),
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("Hold this response open.");
+  await waitForCondition(
+    () => queuedGateway.requests.length === 1 && hold.started,
+    "held active request for picker turn",
+  );
+  await session.waitForText("Thinking", TIMEOUT);
+  await waitForCondition(
+    () => queuedGateway.modelRequests.length > 0,
+    "picker turn model catalog warmup",
+  );
+  return { hold, gateway: queuedGateway, stderrPath, tracePath };
+}
+
+function pickerTurnStillLive(pane: string, hold: HoldState): boolean {
+  return hold.started && !hold.cancelled && pane.includes("Thinking") &&
+    !/\bcancelled\b/.test(pane);
+}
+
+function pickerEscapeSnapshot(pane: string, hold: HoldState, pickerVisible: boolean) {
+  return {
+    cancelled: hold.cancelled,
+    pickerVisible,
+    thinking: pane.includes("Thinking"),
+    notice: /\bcancelled\b/.test(pane),
+  };
+}
+
 describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "full-window output limit is omitted from the agent request",
@@ -3134,9 +3224,129 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(pane).toContain("/model provider/queued-hidden");
       expect(pane).not.toContain(hiddenModel);
       await session.sendKeys("Enter");
-      pane = await session.capturePane();
-      expect(pane).toContain("/model provider/queued-hidden");
-      expect(pane).not.toContain(hiddenModel);
+      pane = await session.waitForPane(
+        (paneText) =>
+          hasEmptyComposer(paneText) &&
+          paneText.includes(`Next turn will use ${hiddenModel}`) &&
+          paneText.includes("1 queued message") &&
+          !composerContains(paneText, "/model provider/queued-hidden"),
+        TIMEOUT,
+        { description: "incomplete /model applied for the next turn and closed the editor" },
+      );
+      expect(pane).not.toContain("Enter This session");
+      expect(pane).not.toContain("Enter Session");
+      expect(queuedGateway.requests).toHaveLength(1);
+
+      await session.sendKeys("Up");
+      pane = await session.waitForPane(
+        (paneText) =>
+          paneText.includes("QUEUED_MODEL_PICKER_DRAFT") &&
+          paneText.includes("paused"),
+        TIMEOUT,
+        { description: "original queued draft survived the /model command" },
+      );
+      expect(composerContains(pane, "QUEUED_MODEL_PICKER_DRAFT")).toBe(true);
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "queued review complete /model applies to the next turn without firing a request",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fiber-tui-queued-model-complete-")));
+      const home = join(root, "home");
+      const workspacePath = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fiber"), { recursive: true });
+      mkdirSync(workspacePath, { recursive: true });
+      writeFileSync(join(home, ".fiber", "settings.json"), "{}");
+      const workspace = realpathSync(workspacePath);
+      const hold: SplitHoldState = { started: false, cancelled: false };
+      const nextModel = "queued-next-model";
+      const queuedDraft = "QUEUED_MODEL_COMPLETE_DRAFT";
+      const queuedGateway = startCodexQueue(
+        [
+          () =>
+            splitHeldCodexResponse(
+              hold,
+              "ACTIVE_MODEL_COMPLETE_QUEUE_STARTED\n",
+              "ACTIVE_MODEL_COMPLETE_QUEUE_FINISHED",
+            ),
+        ],
+        {
+          models: [
+            { id: MODEL, type: "language", tags: ["tool-use"] },
+            { id: nextModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      gateway = queuedGateway;
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        width: 80,
+        height: 24,
+        env: seededFakeCodexEnv(home, queuedGateway, {
+          FIBER_MODEL: MODEL,
+        }),
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Hold the queued complete model command turn open.");
+      await waitForCondition(
+        () => queuedGateway.requests.length === 1 && hold.started,
+        "held active request for queued complete /model",
+      );
+      await waitForCondition(
+        () => queuedGateway.modelRequests.length > 0,
+        "queued complete /model catalog warmup",
+      );
+      await session.sendText(queuedDraft);
+      await session.waitForPane(
+        (pane) => pane.includes(queuedSummaryText(1)),
+        TIMEOUT,
+      );
+
+      await session.sendKeys("Up");
+      await session.waitForText("paused", TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.sendLiteralText(`/model ${nextModel} auto`);
+      await session.waitForPane(
+        (pane) => composerContains(pane, `/model ${nextModel} auto`),
+        TIMEOUT,
+        { description: "queued review composer has a complete /model command" },
+      );
+
+      await session.sendKeys("Enter");
+      const pane = await session.waitForPane(
+        (paneText) =>
+          hasEmptyComposer(paneText) &&
+          paneText.includes(`Next turn will use ${nextModel}`) &&
+          paneText.includes("1 queued message") &&
+          !composerContains(paneText, `/model ${nextModel}`),
+        TIMEOUT,
+        { description: "complete /model closed the editor and stayed queued" },
+      );
+      expect(hasEmptyComposer(pane)).toBe(true);
+      expect(pane).not.toContain("Invalid /model");
+      expect(pane).not.toContain("Enter This session");
+      expect(pane).not.toContain("Enter Session");
+      expect(hold.started).toBe(true);
+      expect(hold.cancelled).toBe(false);
+      expect(queuedGateway.requests).toHaveLength(1);
+
+      await session.sendKeys("Up");
+      await session.waitForPane(
+        (paneText) =>
+          composerContains(paneText, queuedDraft) && paneText.includes("paused"),
+        TIMEOUT,
+        { description: "queued draft survived the complete /model command" },
+      );
       expect(queuedGateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
@@ -5083,5 +5293,455 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
     },
     TIMEOUT * 3,
+  );
+
+  test(
+    "file picker navigates and selects during a held stream",
+    async () => {
+      const { hold, gateway: heldGateway, stderrPath, tracePath } =
+        await launchHeldPickerTurn({
+          prefix: "fiber-tui-held-file-picker-",
+          files: {
+            "src/held-picker-alpha.zig": "alpha\n",
+            "src/held-picker-beta.zig": "beta\n",
+          },
+          trace: true,
+        });
+
+      await session!.sendLiteral("@held-picker");
+      const openPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes("held-picker-alpha.zig") &&
+          pane.includes("held-picker-beta.zig"),
+        TIMEOUT,
+        { description: "file picker listing held-picker files while Thinking" },
+      );
+      expect(composerContains(openPane, "@held-picker")).toBe(true);
+      expect(composerContains(openPane, ".zig")).toBe(false);
+      const listedFirst =
+        openPane.indexOf("held-picker-alpha.zig") < openPane.indexOf("held-picker-beta.zig")
+          ? "src/held-picker-alpha.zig"
+          : "src/held-picker-beta.zig";
+      const listedSecond =
+        listedFirst === "src/held-picker-alpha.zig"
+          ? "src/held-picker-beta.zig"
+          : "src/held-picker-alpha.zig";
+
+      await session!.sendKeys("Down");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes("held-picker-alpha.zig") &&
+          pane.includes("held-picker-beta.zig"),
+        TIMEOUT,
+        { description: "file picker still lists both files after Down" },
+      );
+      await session!.sendKeys("Enter");
+      const selectedPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, `@${listedSecond}`),
+        TIMEOUT,
+        { description: "file picker Down selection landed in the composer" },
+      );
+      expect(composerContains(selectedPane, `@${listedFirst}`)).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(tracePath, "utf8")).toContain(
+        "file picker Enter consumed selected=true",
+      );
+      expect(selectedPane).not.toMatch(/\bcancelled\b/);
+
+      hold.release?.();
+      await session!.waitForText(HELD_PICKER_DONE, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session!.isAlive()).toBe(true);
+      expect(session!.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "model picker navigates and selects during a held stream",
+    async () => {
+      const { hold, gateway: heldGateway, stderrPath } = await launchHeldPickerTurn({
+        prefix: "fiber-tui-held-model-picker-",
+        models: [{ id: HELD_NAV_MODEL_ALPHA }, { id: HELD_NAV_MODEL_BETA }],
+      });
+
+      await session!.sendLiteral("/model held-nav");
+      const openPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes(HELD_NAV_MODEL_ALPHA) &&
+          pane.includes(HELD_NAV_MODEL_BETA) &&
+          pane.includes("Enter This session"),
+        TIMEOUT,
+        { description: "model picker listing both held-nav models while Thinking" },
+      );
+      expect(composerContains(openPane, "/model held-nav")).toBe(true);
+
+      await session!.sendKeys("Down");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes(HELD_NAV_MODEL_ALPHA) &&
+          pane.includes(HELD_NAV_MODEL_BETA),
+        TIMEOUT,
+        { description: "model picker still lists both models after Down" },
+      );
+      await session!.sendKeys("Enter");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, `/model ${HELD_NAV_MODEL_BETA}`) &&
+          pane.includes("default") &&
+          pane.includes("low") &&
+          pane.includes("high") &&
+          pane.includes("Enter This session"),
+        TIMEOUT,
+        { description: "first Enter opened the effort stage for held-nav-beta" },
+      );
+      await session!.sendKeys("Enter");
+      const selectedPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes(`Next turn will use ${HELD_NAV_MODEL_BETA}`),
+        TIMEOUT,
+        { description: "second Enter applied held-nav-beta for this session" },
+      );
+      expect(pickerTurnStillLive(selectedPane, hold)).toBe(true);
+      expect(heldGateway.requests).toHaveLength(1);
+
+      hold.release?.();
+      await session!.waitForText(HELD_PICKER_DONE, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session!.isAlive()).toBe(true);
+      expect(session!.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "Escape dismisses pickers during a held stream without cancelling",
+    async () => {
+      const { hold, gateway: heldGateway, stderrPath } = await launchHeldPickerTurn({
+        prefix: "fiber-tui-held-picker-escape-",
+        files: {
+          "src/held-picker-esc.zig": "escape\n",
+        },
+      });
+
+      await session!.sendLiteral("@held-picker-esc");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) && composerContains(pane, "@held-picker-esc"),
+        TIMEOUT,
+        { description: "composer has the file query during Thinking" },
+      );
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) && pane.includes("held-picker-esc.zig"),
+        TIMEOUT,
+        { description: "file picker listing held-picker-esc.zig while Thinking" },
+      );
+      await session!.sendKeys("Escape");
+      const afterFileEscape = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, "@held-picker-esc") &&
+          !pane.includes("held-picker-esc.zig"),
+        TIMEOUT,
+        { description: "file picker gone after Escape while Thinking" },
+      );
+      expect(pickerEscapeSnapshot(
+        afterFileEscape,
+        hold,
+        afterFileEscape.includes("held-picker-esc.zig"),
+      )).toEqual({
+        cancelled: false,
+        pickerVisible: false,
+        thinking: true,
+        notice: false,
+      });
+      expect(heldGateway.requests).toHaveLength(1);
+
+      await session!.sendKeys("C-u");
+      await session!.waitForPane(
+        (pane) => pickerTurnStillLive(pane, hold) && hasEmptyComposer(pane),
+        TIMEOUT,
+        { description: "composer cleared after file picker Escape" },
+      );
+
+      await session!.sendLiteral("/model ");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) && composerContains(pane, "/model"),
+        TIMEOUT,
+        { description: "composer has /model during Thinking" },
+      );
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          pane.includes(HELD_PICKER_MODEL) &&
+          pane.includes("Enter This session"),
+        TIMEOUT,
+        { description: "model picker listing held-turn-model while Thinking" },
+      );
+      await session!.sendKeys("Escape");
+      const afterModelEscape = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, "/model") &&
+          !pane.includes(HELD_PICKER_MODEL) &&
+          !pane.includes("Enter This session"),
+        TIMEOUT,
+        { description: "model picker gone after Escape while Thinking" },
+      );
+      expect(pickerEscapeSnapshot(
+        afterModelEscape,
+        hold,
+        afterModelEscape.includes(HELD_PICKER_MODEL),
+      )).toEqual({
+        cancelled: false,
+        pickerVisible: false,
+        thinking: true,
+        notice: false,
+      });
+      expect(heldGateway.requests).toHaveLength(1);
+
+      hold.release?.();
+      await session!.waitForText(HELD_PICKER_DONE, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session!.isAlive()).toBe(true);
+      expect(session!.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "exact quoted file match closes the quote during a held stream",
+    async () => {
+      const { hold, gateway: heldGateway, stderrPath, tracePath } =
+        await launchHeldPickerTurn({
+          prefix: "fiber-tui-held-quoted-file-",
+          files: {
+            "space dir/item.txt": "quoted\n",
+          },
+          trace: true,
+        });
+
+      await session!.sendLiteral('Review @"space dir/item.txt');
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, '@"space dir/item.txt') &&
+          pane.includes("space dir/item.txt"),
+        TIMEOUT,
+        { description: "quoted file picker listing while Thinking" },
+      );
+      await session!.sendKeys("Enter");
+      const selectedPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, '@"space dir/item.txt"'),
+        TIMEOUT,
+        { description: "quoted file match closed on Enter" },
+      );
+      expect(composerContains(selectedPane, '@"space dir/item.txt"')).toBe(true);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(tracePath, "utf8")).toContain(
+        "file picker Enter consumed selected=true",
+      );
+
+      hold.release?.();
+      await session!.waitForText(HELD_PICKER_DONE, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session!.isAlive()).toBe(true);
+      expect(session!.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "exact directory match adds a slash during a held stream",
+    async () => {
+      const { hold, gateway: heldGateway, stderrPath, tracePath } =
+        await launchHeldPickerTurn({
+          prefix: "fiber-tui-held-directory-",
+          files: {
+            "src/held-picker-dir/readme.txt": "dir\n",
+          },
+          trace: true,
+        });
+
+      await session!.sendLiteral("@src/held-picker-dir");
+      await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, "@src/held-picker-dir") &&
+          pane.includes("held-picker-dir/"),
+        TIMEOUT,
+        { description: "directory picker listing while Thinking" },
+      );
+      await session!.sendKeys("Enter");
+      const selectedPane = await session!.waitForPane(
+        (pane) =>
+          pickerTurnStillLive(pane, hold) &&
+          composerContains(pane, "@src/held-picker-dir/"),
+        TIMEOUT,
+        { description: "directory match added a trailing slash" },
+      );
+      expect(composerContains(selectedPane, "@src/held-picker-dir/readme")).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(tracePath, "utf8")).toContain(
+        "file picker Enter consumed selected=true",
+      );
+
+      hold.release?.();
+      await session!.waitForText(HELD_PICKER_DONE, TIMEOUT);
+      expect(hold.cancelled).toBe(false);
+      expect(heldGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session!.isAlive()).toBe(true);
+      expect(session!.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "queued review edits model-shaped drafts with ordinary Space Tab and Enter",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fiber-tui-queued-model-edit-")));
+      const home = join(root, "home");
+      const workspacePath = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fiber"), { recursive: true });
+      mkdirSync(workspacePath, { recursive: true });
+      writeFileSync(join(home, ".fiber", "settings.json"), "{}");
+      const workspace = realpathSync(workspacePath);
+      const hold: SplitHoldState = { started: false, cancelled: false };
+      const hiddenModel = "provider/queued-edit-model";
+      const queuedGateway = startCodexQueue(
+        [
+          () =>
+            splitHeldCodexResponse(
+              hold,
+              "ACTIVE_MODEL_EDIT_QUEUE_STARTED\n",
+              "ACTIVE_MODEL_EDIT_QUEUE_FINISHED",
+            ),
+        ],
+        {
+          models: [
+            { id: MODEL, type: "language", tags: ["tool-use"] },
+            { id: hiddenModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      gateway = queuedGateway;
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        width: 80,
+        height: 24,
+        env: seededFakeCodexEnv(home, queuedGateway, {
+          FIBER_MODEL: MODEL,
+        }),
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Hold the queued model-shaped edit turn open.");
+      await waitForCondition(
+        () => queuedGateway.requests.length === 1 && hold.started,
+        "held active request for queued model-shaped edit",
+      );
+      await waitForCondition(
+        () => queuedGateway.modelRequests.length > 0,
+        "queued model-shaped edit catalog warmup",
+      );
+      await session.sendText("QUEUED_MODEL_EDIT_DRAFT");
+      await session.waitForPane(
+        (pane) => pane.includes(queuedSummaryText(1)),
+        TIMEOUT,
+      );
+
+      await session.sendKeys("Up");
+      await session.waitForText("paused", TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.sendLiteralText("/model provider/queued-edit");
+      await session.waitForPane(
+        (pane) => composerContains(pane, "/model provider/queued-edit"),
+        TIMEOUT,
+        { description: "queued review composer has model-shaped draft" },
+      );
+      expect(await session.capturePane()).not.toContain(hiddenModel);
+
+      await session.sendKeys("Tab");
+      let pane = await session.waitForPane(
+        (paneText) =>
+          composerContains(paneText, "/model provider/queued-edit") &&
+          !composerContains(paneText, hiddenModel) &&
+          !composerContains(paneText, "/model provider/queued-edit-model"),
+        TIMEOUT,
+        { description: "Tab left the queued model-shaped draft unchanged" },
+      );
+
+      await session.sendLiteral(" ");
+      await session.sendLiteral("x");
+      pane = await session.waitForPane(
+        (paneText) => composerContains(paneText, "/model provider/queued-edit x"),
+        TIMEOUT,
+        { description: "Space inserted into the queued model-shaped draft" },
+      );
+      expect(pane).not.toContain(hiddenModel);
+
+      await session.sendKeys("BSpace");
+      pane = await session.waitForPane(
+        (paneText) =>
+          composerContains(paneText, "/model provider/queued-edit") &&
+          !composerContains(paneText, "/model provider/queued-edit x"),
+        TIMEOUT,
+        { description: "draft returned to model-shaped text" },
+      );
+      expect(pane).not.toContain(hiddenModel);
+
+      await session.sendKeys("Escape");
+      pane = await session.waitForPane(
+        (paneText) =>
+          hasEmptyComposer(paneText) &&
+          paneText.includes("1 queued message") &&
+          !composerContains(paneText, "/model provider/queued-edit") &&
+          paneText.includes("Generating"),
+        TIMEOUT,
+        { description: "Escape hid the model-shaped queued editor" },
+      );
+      expect(pane).not.toContain("Enter This session");
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(hold.cancelled).toBe(false);
+
+      await session.sendKeys("Up");
+      pane = await session.waitForPane(
+        (paneText) =>
+          composerContains(paneText, "QUEUED_MODEL_EDIT_DRAFT") &&
+          paneText.includes("paused"),
+        TIMEOUT,
+        { description: "original queued draft survived Escape out of the model-shaped editor" },
+      );
+      expect(composerContains(pane, "QUEUED_MODEL_EDIT_DRAFT")).toBe(true);
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
   );
 });

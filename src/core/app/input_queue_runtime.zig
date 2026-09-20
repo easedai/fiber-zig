@@ -44,6 +44,11 @@ pub const State = struct {
     pub fn active(self: *const State) bool {
         return self.reason != null;
     }
+
+    pub fn ownsComposer(self: *const State) bool {
+        const index = self.selected_index orelse return false;
+        return self.visible and self.active() and index < self.entries.len;
+    }
 };
 
 pub const VisibleReviewMeasurement = struct {
@@ -60,7 +65,7 @@ pub fn measureVisibleReviewRows(
 
     var result: VisibleReviewMeasurement = .{};
     for (state.entries, 0..) |entry, entry_index| {
-        const editing = state.selected_index != null and state.selected_index.? == entry_index;
+        const editing = state.ownsComposer() and state.selected_index.? == entry_index;
         const row_count: u16 = if (editing) blk: {
             result.editor_active = true;
             const summary = visual_layout.summarize(editor_source, null);
@@ -448,18 +453,35 @@ pub fn Runtime(comptime App: type) type {
             const index = state.selected_index orelse return error.QueueReviewSelectionMissing;
             if (index >= state.entries.len) return error.QueueReviewSelectionMissing;
 
-            try writeSelectedDraft(
-                app,
-                app.input_runtime.edit_state.input.items,
-                app.pending_images.items,
-                app.input_runtime.entities.skill_tokens.items,
-            );
             paste_blocks.deinitBlocks(app.alloc, &state.entries[index].pasted_blocks);
             state.entries[index].pasted_blocks = app.input_runtime.entities.pasted_blocks;
             app.input_runtime.entities.pasted_blocks = .empty;
             state.entries[index].image_tokens.deinit(app.alloc);
             state.entries[index].image_tokens = app.input_runtime.entities.image_tokens;
             app.input_runtime.entities.image_tokens = .empty;
+
+            if (app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state)) {
+                app.queued_prompt_review.selected_dirty = false;
+                return;
+            }
+
+            // Hand-back already moved attachments onto the entry. If this write
+            // fails, put them back on the composer so the still-visible editor
+            // stays consistent and a retry of stashSelected cannot deinit the
+            // entry's lists a second time.
+            errdefer {
+                app.input_runtime.entities.pasted_blocks = state.entries[index].pasted_blocks;
+                state.entries[index].pasted_blocks = .empty;
+                app.input_runtime.entities.image_tokens = state.entries[index].image_tokens;
+                state.entries[index].image_tokens = .empty;
+            }
+
+            try writeSelectedDraft(
+                app,
+                app.input_runtime.edit_state.input.items,
+                app.pending_images.items,
+                app.input_runtime.entities.skill_tokens.items,
+            );
             debug_trace.eventf(
                 "input",
                 "queue_review_draft_stashed",
@@ -820,6 +842,46 @@ const ReviewTestApp = struct {
         self.pending_images.clearRetainingCapacity();
     }
 };
+
+fn enqueueReviewPromptWithPastedBlock(
+    alloc: std.mem.Allocator,
+    app: *ReviewTestApp,
+    compact: []const u8,
+    pasted_text: []const u8,
+    placeholder: []const u8,
+) !void {
+    var prompt = try makeReviewTestPrompt(alloc, compact);
+    errdefer worker_runtime.freeQueuedPrompt(alloc, prompt);
+    const paste_start = std.mem.find(u8, compact, placeholder).?;
+    var blocks = [_]paste_blocks.PastedBlock{.{
+        .id = 1,
+        .text = @constCast(pasted_text),
+        .line_count = paste_blocks.countLines(pasted_text),
+        .span = .{
+            .raw_start = paste_start,
+            .raw_end = paste_start + placeholder.len,
+        },
+    }};
+    const image_label = "[Image #3]";
+    var image_tokens: []const entity_spans.ImageTokenSpan = &.{};
+    var token_storage: [1]entity_spans.ImageTokenSpan = undefined;
+    if (std.mem.find(u8, compact, image_label)) |image_start| {
+        token_storage[0] = .{
+            .id = 3,
+            .span = .{
+                .raw_start = image_start,
+                .raw_end = image_start + image_label.len,
+            },
+        };
+        image_tokens = &token_storage;
+    }
+    prompt.review_draft = try worker_runtime.dupeQueueReviewDraft(alloc, .{
+        .input = @constCast(compact),
+        .pasted_blocks = &blocks,
+        .image_tokens = @constCast(image_tokens),
+    });
+    try app.worker.enqueuePrompt(alloc, prompt);
+}
 
 fn makeReviewTestPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     const prompt = try alloc.dupe(u8, text);
@@ -1510,4 +1572,98 @@ test "post-cancel review restores reversed image appearance order with stable id
     try std.testing.expectEqualStrings("/tmp/two.png", app.pending_images.items[0].path);
     try std.testing.expectEqual(@as(usize, 1), app.pending_images.items[1].id);
     try std.testing.expectEqualStrings("/tmp/one.png", app.pending_images.items[1].path);
+}
+
+test "hideVisibleDraft drops a model-shaped editor without stashing it" {
+    const alloc = std.testing.allocator;
+    var app = ReviewTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.worker.enqueuePrompt(alloc, try makeReviewTestPrompt(alloc, "ORIGINAL_QUEUE"));
+
+    const rt = Runtime(ReviewTestApp);
+    try std.testing.expect(try rt.routeVertical(&app, .up));
+    try std.testing.expectEqualStrings("ORIGINAL_QUEUE", app.input_runtime.edit_state.input.items);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/queued-hidden");
+    rt.markVisibleSelectionDirty(&app);
+
+    try std.testing.expect(try rt.hideVisibleDraft(&app));
+    try std.testing.expect(!app.queued_prompt_review.visible);
+    try std.testing.expectEqualStrings("ORIGINAL_QUEUE", app.queued_prompt_review.entries[0].draft.reviewInput());
+    try std.testing.expect(!app.queued_prompt_review.entries[0].dirty);
+    try std.testing.expect(!app.queued_prompt_review.selected_dirty);
+}
+
+test "model-shaped stash keeps queued pasted blocks on hide and vertical navigation" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Pasted text #1, 2 lines]";
+    const image_label = "[Image #3]";
+    const compact = "ORIGINAL_QUEUE " ++ placeholder ++ " " ++ image_label;
+    const pasted_text = "pasted\ncontent";
+    const model_shaped = "/model provider/some-model";
+
+    {
+        var app = ReviewTestApp{ .alloc = alloc };
+        defer app.deinit();
+        try enqueueReviewPromptWithPastedBlock(alloc, &app, compact, pasted_text, placeholder);
+
+        const rt = Runtime(ReviewTestApp);
+        try std.testing.expect(try rt.routeVertical(&app, .up));
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+
+        // Type at the start so the buffer becomes model-shaped without going
+        // through replace(), which would clearBlocks the composer entities
+        // and could not witness this bug.
+        try app.input_runtime.edit_state.input.insertSlice(alloc, 0, model_shaped ++ " ");
+        app.input_runtime.edit_state.cursor = (model_shaped ++ " ").len;
+        rt.markVisibleSelectionDirty(&app);
+        try std.testing.expect(app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state));
+
+        try std.testing.expect(try rt.hideVisibleDraft(&app));
+        try std.testing.expectEqual(@as(usize, 1), app.queued_prompt_review.entries[0].pasted_blocks.items.len);
+        try std.testing.expectEqualStrings(
+            pasted_text,
+            app.queued_prompt_review.entries[0].pasted_blocks.items[0].text,
+        );
+        try std.testing.expectEqual(@as(usize, 1), app.queued_prompt_review.entries[0].image_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 3), app.queued_prompt_review.entries[0].image_tokens.items[0].id);
+        try std.testing.expectEqualStrings(compact, app.queued_prompt_review.entries[0].draft.reviewInput());
+        try std.testing.expect(!app.queued_prompt_review.entries[0].dirty);
+    }
+
+    {
+        var app = ReviewTestApp{ .alloc = alloc };
+        defer app.deinit();
+        try enqueueReviewPromptWithPastedBlock(alloc, &app, compact, pasted_text, placeholder);
+        try app.worker.enqueuePrompt(alloc, try makeReviewTestPrompt(alloc, "NEWER_QUEUE"));
+
+        const rt = Runtime(ReviewTestApp);
+        try std.testing.expect(try rt.routeVertical(&app, .up));
+        try std.testing.expect(try rt.routeVertical(&app, .up));
+        try std.testing.expectEqualStrings(compact, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+
+        try app.input_runtime.edit_state.input.insertSlice(alloc, 0, model_shaped ++ " ");
+        app.input_runtime.edit_state.cursor = (model_shaped ++ " ").len;
+        rt.markVisibleSelectionDirty(&app);
+        try std.testing.expect(app.input_runtime.picker.isModelShapedInput(&app.input_runtime.edit_state));
+
+        try std.testing.expect(try rt.routeVertical(&app, .down));
+        try std.testing.expectEqualStrings("NEWER_QUEUE", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.queued_prompt_review.entries[0].pasted_blocks.items.len);
+        try std.testing.expectEqualStrings(
+            pasted_text,
+            app.queued_prompt_review.entries[0].pasted_blocks.items[0].text,
+        );
+        try std.testing.expectEqual(@as(usize, 1), app.queued_prompt_review.entries[0].image_tokens.items.len);
+        try std.testing.expectEqualStrings(compact, app.queued_prompt_review.entries[0].draft.reviewInput());
+        try std.testing.expect(!app.queued_prompt_review.entries[0].dirty);
+    }
+}
+
+test "ownsComposer requires a visible selected entry" {
+    var state = State{};
+    try std.testing.expect(!state.ownsComposer());
+    state.visible = true;
+    try std.testing.expect(!state.ownsComposer());
 }

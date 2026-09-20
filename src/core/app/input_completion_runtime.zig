@@ -89,10 +89,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (app.input_runtime.picker.isInlinePickerSuppressed(.slash)) return false;
             if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return false;
             // Model query always owns this slot. Mid-turn bare `/model` does too
-            // (list stays hidden); idle bare `/model` still surfaces slash rows.
-            if (comptime @hasField(App, "stream")) {
-                if (app.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return false;
-            }
+            // before the staged picker opens; idle bare `/model` still surfaces slash rows.
+            if (streamBareModelOwnsKeys(app)) return false;
             return command_specs.slashCompletionPrefix(
                 app.slashRegistry(),
                 app.input_runtime.edit_state.input.items,
@@ -137,11 +135,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "approval_prompt")) {
                 if (app.approval_prompt.isActive()) return null;
             }
+            if (queueReviewOwnsComposer(app)) {
+                return if (hasFileQuery(app)) .file else null;
+            }
             if (comptime @hasField(App, "stream")) {
                 if (app.stream.active) {
-                    if (queueReviewOwnsComposer(app)) {
-                        return if (hasFileQuery(app)) .file else null;
-                    }
+                    if (hasModelQuery(app)) return .model;
+                    if (hasFileQuery(app)) return .file;
                     if (visibleInlineSlashCompletion(app) != null) return .slash;
                     if (visibleSlashCompletionCount(app) > 0) return .slash;
                     return null;
@@ -371,17 +371,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (routeAuthPickerMove(app, delta)) return true;
             if (try routeSkillsMenuMove(app, delta)) return true;
             if (try routeSessionPickerMove(app, delta)) return true;
-            const stream_suppresses_file_picker = app.stream.active and !queueReviewOwnsComposer(app);
-            if (!stream_suppresses_file_picker and hasFileQuery(app)) {
+            if (hasFileQuery(app)) {
                 navigateFilePicker(app, delta);
                 return true;
             }
             if (hasModelQuery(app)) {
-                if (!app.stream.active) navigateModelPicker(app, delta);
+                if (queueReviewOwnsComposer(app)) return false;
+                navigateModelPicker(app, delta);
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
-            if (app.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return true;
+            if (streamBareModelOwnsKeys(app)) return true;
             return false;
         }
 
@@ -706,11 +706,18 @@ pub fn CompletionRuntime(comptime App: type) type {
             return !queueReviewOwnsComposer(app);
         }
 
-        fn queueReviewOwnsComposer(app: *App) bool {
+        pub fn queueReviewOwnsComposer(app: *App) bool {
             if (comptime @hasField(App, "queued_prompt_review")) {
-                return app.queued_prompt_review.visible;
+                return app.queued_prompt_review.ownsComposer();
             }
             return false;
+        }
+
+        fn streamBareModelOwnsKeys(app: *App) bool {
+            if (queueReviewOwnsComposer(app)) return false;
+            if (comptime !@hasField(App, "stream")) return false;
+            return app.stream.active and
+                picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state);
         }
 
         fn catalogMenuOwnsSurface(app: *App) bool {
@@ -845,14 +852,27 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn submitFilePickerOnEnter(app: *App, max_input_len: usize) !?edit_contract.InsertResult {
             if (!filePickerOwnsSurface(app)) return null;
+            const follow_up_composer = queueReviewOwnsComposer(app) or
+                if (comptime @hasField(App, "stream")) app.stream.active else false;
             var results: [file_picker_completion_cap]file_index.SearchResult = undefined;
             var spans: [file_picker_match_span_cap]file_index.MatchSpan = undefined;
             var paths: [file_picker_path_storage_cap]u8 = undefined;
             const selection = resolveFilePickerSelection(app, &results, &spans, &paths) catch |err| {
                 rejectFilePickerSearch(app, err);
-                return .inactive;
+                return if (follow_up_composer) null else .inactive;
             } orelse return null;
+            // Follow-up composers (active stream or queued review): a fully
+            // typed unquoted file already matches the selected row. Leave Enter
+            // for submit/queue instead of inserting a terminator space. A quoted
+            // exact match is still open, so consume Enter to close it. Idle still
+            // accepts every exact match.
+            if (follow_up_composer and
+                selection.choice.kind != .directory and
+                !selection.query.quoted and
+                std.mem.eql(u8, selection.query.query, selection.choice.path))
+                return null;
             const result = try applyFilePickerSelection(app, selection, max_input_len);
+            if (result == .inactive and follow_up_composer) return null;
             debug_trace.logf(
                 "input",
                 "file picker Enter consumed selected={s} limit_exceeded={s}",
@@ -866,6 +886,10 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn filePickerOwnsSurface(app: *App) bool {
             return visibleInlinePickerKind(app) == .file;
+        }
+
+        pub fn modelPickerOwnsSurface(app: *App) bool {
+            return visibleInlinePickerKind(app) == .model;
         }
 
         fn isCurrentFileCompletion(app: *App, query: []const u8, path: []const u8, kind: file_index.CandidateKind) bool {
@@ -883,6 +907,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn navigateModelPicker(app: *App, delta: i32) void {
+            if (queueReviewOwnsComposer(app)) return;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return;
             switch (query.stage) {
                 .model => navigateModelCompletion(app, query.query, delta),
@@ -974,6 +999,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn autocompleteModelPickerSelection(app: *App) !void {
+            if (queueReviewOwnsComposer(app)) return;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return;
             switch (query.stage) {
                 .model => {
@@ -1010,6 +1036,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn advanceModelPickerOnSpace(app: *App) !bool {
+            if (queueReviewOwnsComposer(app)) return false;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return false;
             if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
 
@@ -1048,6 +1075,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn submitModelPicker(app: *App) !bool {
+            if (queueReviewOwnsComposer(app)) return false;
             switch (app.input_runtime.picker.model_picker_stage) {
                 .model => {
                     if (app.isModelCacheLoading()) {
@@ -1151,6 +1179,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn openCurrentModelPicker(app: *App) !void {
+            if (queueReviewOwnsComposer(app)) return;
             try app.input_runtime.textReplacementState().replace(app.alloc, "/model ");
             app.input_runtime.picker.model_completion_anchor_current = true;
             app.shell.render_requests.request(.footer);
@@ -1186,6 +1215,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn stepBackModelPicker(app: *App) !bool {
+            if (queueReviewOwnsComposer(app)) return false;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return false;
             if (query.stage == .model) return false;
             if (!app.input_runtime.picker.hasPendingModelPickerSelection()) return false;
@@ -1242,11 +1272,13 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         pub fn shouldPreserveModelPickerInsert(app: *App) bool {
+            if (queueReviewOwnsComposer(app)) return false;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return false;
             return query.stage != .model and app.input_runtime.edit_state.cursor == app.input_runtime.edit_state.input.items.len;
         }
 
         pub fn shouldPreserveModelPickerBackspace(app: *App) bool {
+            if (queueReviewOwnsComposer(app)) return false;
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return false;
             return query.stage != .model and query.query.len > 0 and app.input_runtime.edit_state.cursor == app.input_runtime.edit_state.input.items.len;
         }
@@ -1361,6 +1393,24 @@ const FilePickerTestApp = struct {
         return true;
     }
 };
+
+fn activateTestQueuedReview(alloc: std.mem.Allocator, state: *input_queue_runtime.State, prompt: []const u8) !void {
+    const entries = try alloc.alloc(input_queue_runtime.ReviewEntry, 1);
+    entries[0] = .{
+        .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        },
+    };
+    state.* = .{
+        .entries = entries,
+        .selected_index = 0,
+        .reason = .manual,
+        .visible = true,
+    };
+}
 
 const FilesystemFilePickerTestApp = struct {
     alloc: std.mem.Allocator,
@@ -1691,7 +1741,7 @@ test "inline skill completion stays inactive when its suffix cannot render" {
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "x $man");
 
-    app.queued_prompt_review.visible = true;
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
     try std.testing.expectEqual(
         @as(?InlineSkillCompletion, null),
         rt.visibleInlineSkillCompletion(&app),
@@ -1803,7 +1853,52 @@ fn expectInlineSkillCompletionInactive(app: *InlineCompletionTestApp) !void {
     );
 }
 
-test "streaming suppresses file selection until queued review owns the composer" {
+test "queue review excludes an existing model query from picker ownership" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(InlineCompletionTestApp);
+    var app = InlineCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/model");
+
+    try std.testing.expect(rt.hasModelQuery(&app));
+    try std.testing.expect(!rt.modelPickerOwnsSurface(&app));
+    try std.testing.expect(!rt.dismissVisibleInlinePicker(&app));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerSuppressed(.model));
+}
+
+test "visible queued review flag without an editor does not hide the model picker" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(InlineCompletionTestApp);
+    var app = InlineCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.queued_prompt_review.visible = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/model");
+
+    try std.testing.expect(rt.hasModelQuery(&app));
+    try std.testing.expect(!rt.queueReviewOwnsComposer(&app));
+    try std.testing.expect(rt.modelPickerOwnsSurface(&app));
+}
+
+test "queued review Escape dismisses a file picker without hiding the draft" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }},
+    };
+    defer app.deinit();
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/mai");
+
+    try std.testing.expect(rt.filePickerOwnsSurface(&app));
+    try std.testing.expect(rt.dismissVisibleInlinePicker(&app));
+    try std.testing.expect(!rt.filePickerOwnsSurface(&app));
+    try std.testing.expectEqualStrings("Review @src/mai", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.queued_prompt_review.visible);
+}
+
+test "streaming file selection does not require queued review" {
     const alloc = std.testing.allocator;
     const rt = CompletionRuntime(FilePickerTestApp);
     var app = FilePickerTestApp{
@@ -1815,17 +1910,155 @@ test "streaming suppresses file selection until queued review owns the composer"
     app.stream.active = true;
 
     try std.testing.expectEqual(
-        @as(?edit_contract.InsertResult, null),
-        try rt.submitFilePickerOnEnter(&app, 4096),
-    );
-    try std.testing.expectEqualStrings("review @src/mai", app.input_runtime.edit_state.input.items);
-
-    app.queued_prompt_review.visible = true;
-    try std.testing.expectEqual(
         edit_contract.InsertResult.inserted,
         (try rt.submitFilePickerOnEnter(&app, 4096)).?,
     );
     try std.testing.expectEqualStrings("review @src/main.zig ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.queued_prompt_review.selected_dirty);
+}
+
+test "idle exact file match still consumes Enter" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/main.zig");
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @src/main.zig ", app.input_runtime.edit_state.input.items);
+}
+
+test "active stream complete file path leaves Enter for submit" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/main.zig");
+    app.stream.active = true;
+
+    try std.testing.expectEqual(
+        @as(?edit_contract.InsertResult, null),
+        try rt.submitFilePickerOnEnter(&app, 4096),
+    );
+    try std.testing.expectEqualStrings("Review @src/main.zig", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review complete file path leaves Enter for submit" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/main.zig");
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+
+    try std.testing.expectEqual(
+        @as(?edit_contract.InsertResult, null),
+        try rt.submitFilePickerOnEnter(&app, 4096),
+    );
+    try std.testing.expectEqualStrings("Review @src/main.zig", app.input_runtime.edit_state.input.items);
+}
+
+test "active stream exact quoted file match consumes Enter to close the quote" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "space dir/item.txt", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @\"space dir/item.txt");
+    app.stream.active = true;
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @\"space dir/item.txt\" ", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review exact quoted file match consumes Enter to close the quote" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "space dir/item.txt", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @\"space dir/item.txt");
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @\"space dir/item.txt\" ", app.input_runtime.edit_state.input.items);
+}
+
+test "active stream exact directory match still consumes Enter" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/tools", .kind = .directory }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/tools");
+    app.stream.active = true;
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @src/tools/", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review exact directory match still consumes Enter" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/tools", .kind = .directory }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/tools");
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @src/tools/", app.input_runtime.edit_state.input.items);
+}
+
+test "queued review Enter still completes an incomplete file query" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    var app = FilePickerTestApp{
+        .alloc = alloc,
+        .file_completion_values = &.{.{ .path = "src/main.zig", .kind = .file }},
+    };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "Review @src/mai");
+    app.stream.active = true;
+    try activateTestQueuedReview(alloc, &app.queued_prompt_review, "queued");
+
+    try std.testing.expectEqual(
+        edit_contract.InsertResult.inserted,
+        (try rt.submitFilePickerOnEnter(&app, 4096)).?,
+    );
+    try std.testing.expectEqualStrings("Review @src/main.zig ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.queued_prompt_review.selected_dirty);
 }
 
