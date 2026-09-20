@@ -371,7 +371,7 @@ fn resolveTerminalDisplayTargetFromRows(
     ));
 }
 
-fn terminalDisplayTargetSessionId(
+pub fn terminalDisplayTargetSessionId(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
     call: ToolCall,
@@ -421,6 +421,40 @@ fn commandLabelForSession(
         return row.label;
     }
     return null;
+}
+
+/// Snapshot-only display target for a terminal-session call. Reads the
+/// in-memory projection when a client is provided (mutex plus copy, no IPC)
+/// and otherwise formats `session <id>` from the arguments. Never indexes an
+/// owned TTY or syncs with the host.
+/// The caller owns the returned allocation and must free it with `alloc`.
+pub fn resolveTerminalDisplayTargetFromProjection(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    terminal_client: ?*terminal_client_runtime.Runtime,
+    call: ToolCall,
+) !?[]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer scratch_state.deinit();
+    const session_id = terminalDisplayTargetSessionId(
+        scratch_state.allocator(),
+        registry,
+        call,
+    ) orelse return null;
+
+    var snapshot_storage: ?terminal_ui_projection.Snapshot = null;
+    defer if (snapshot_storage) |*snapshot| snapshot.deinit();
+    if (terminal_client) |runtime| {
+        snapshot_storage = try runtime.terminalProjection(std.heap.c_allocator);
+    }
+    const rows = if (snapshot_storage) |snapshot| snapshot.rows else &.{};
+    return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
+        alloc,
+        workspace_root,
+        session_id,
+        rows,
+    ));
 }
 
 fn shouldIndexOwnedTty(
@@ -1323,5 +1357,66 @@ test "known command label does not index owned TTY" {
     );
     defer alloc.free(target);
     try std.testing.expectEqualStrings("printf KNOWN_READY", target);
+    try std.testing.expectEqual(@as(usize, 0), TestOwnedTtyIndexCalls.count);
+}
+
+fn resolveProjectionOnlyForTest(
+    alloc: Allocator,
+    arguments_json: []const u8,
+    terminal_client: ?*terminal_client_runtime.Runtime,
+) ![]const u8 {
+    const target = (try resolveTerminalDisplayTargetFromProjection(
+        alloc,
+        test_tool_registry,
+        "/tmp/workspace",
+        terminal_client,
+        .{
+            .id = "observe",
+            .name = "shell",
+            .arguments_json = arguments_json,
+        },
+    )) orelse return error.TestExpectedEqual;
+    return target;
+}
+
+test "projection-only resolver uses in-memory label without indexing owned TTY" {
+    const alloc = std.testing.allocator;
+    var terminal: terminal_client_runtime.Runtime = .{};
+    defer terminal.deinit();
+    try terminal.recordSessionLabel(alloc, "shell-projected-426", "printf PROJECTED_READY");
+    TestOwnedTtyIndexCalls.count = 0;
+
+    const target = try resolveProjectionOnlyForTest(
+        alloc,
+        "{\"action\":\"stop\",\"session_id\":\"shell-projected-426\"}",
+        &terminal,
+    );
+    defer alloc.free(target);
+
+    try std.testing.expectEqualStrings("printf PROJECTED_READY", target);
+    try std.testing.expectEqual(@as(usize, 0), TestOwnedTtyIndexCalls.count);
+}
+
+test "projection-only resolver falls back to session id without indexing owned TTY" {
+    const alloc = std.testing.allocator;
+    var terminal: terminal_client_runtime.Runtime = .{};
+    defer terminal.deinit();
+    TestOwnedTtyIndexCalls.count = 0;
+
+    const with_client = try resolveProjectionOnlyForTest(
+        alloc,
+        "{\"action\":\"stop\",\"session_id\":\"shell-unindexed-426\"}",
+        &terminal,
+    );
+    defer alloc.free(with_client);
+    const without_client = try resolveProjectionOnlyForTest(
+        alloc,
+        "{\"action\":\"stop\",\"session_id\":\"shell-unindexed-426\"}",
+        null,
+    );
+    defer alloc.free(without_client);
+
+    try std.testing.expectEqualStrings("session shell-unindexed-426", with_client);
+    try std.testing.expectEqualStrings("session shell-unindexed-426", without_client);
     try std.testing.expectEqual(@as(usize, 0), TestOwnedTtyIndexCalls.count);
 }

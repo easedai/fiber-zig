@@ -9,6 +9,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
@@ -642,9 +643,25 @@ pub const TurnFileMutationDenials = struct {
     }
 };
 
-pub fn deferVisibleLifecycleUntilAfterPermission(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch") or
-        file_mutation_contract.isToolName(tool_name);
+pub fn usesTerminalSessionDisplayTarget(
+    registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) bool {
+    return tooling_presentation.terminalDisplayTargetSessionId(arena, registry, call) != null;
+}
+
+pub fn deferVisibleLifecycleUntilAfterPermission(
+    registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) !bool {
+    if (std.mem.eql(u8, call.name, "web_fetch") or
+        file_mutation_contract.isToolName(call.name))
+    {
+        return true;
+    }
+    return usesTerminalSessionDisplayTarget(registry, arena, call);
 }
 
 pub fn deferCapturedCommandLifecycleForAutoPermissionNotice(
@@ -661,6 +678,109 @@ pub fn deferCapturedCommandLifecycleForAutoPermissionNotice(
             arena,
             call,
         );
+}
+
+test "visible lifecycle deferral covers fetch, file mutation, and terminal session tools" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = test_builtin_tools.registry;
+    try std.testing.expect(try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "fetch",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"https://example.com\"}",
+    }));
+    try std.testing.expect(try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}",
+    }));
+    try std.testing.expect(try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "stop",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s\"}",
+    }));
+    try std.testing.expect(try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "interact",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s\"}",
+    }));
+    try std.testing.expect(!try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "run",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+    }));
+    try std.testing.expect(!try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "list",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"list\"}",
+    }));
+    try std.testing.expect(!try deferVisibleLifecycleUntilAfterPermission(registry, arena, .{
+        .id = "read",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    }));
+}
+
+test "terminal session display target requires a parseable session_id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = test_builtin_tools.registry;
+
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "malformed",
+        .name = "shell",
+        .arguments_json = "{",
+    }));
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "empty",
+        .name = "shell",
+        .arguments_json = "{}",
+    }));
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "stop_no_session",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\"}",
+    }));
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "interact_no_session",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\"}",
+    }));
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "stop_null_session",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\",\"session_id\":null}",
+    }));
+    try std.testing.expect(usesTerminalSessionDisplayTarget(registry, arena, .{
+        .id = "stop",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s\"}",
+    }));
+
+    const static_session_tool = tool_dispatch.Tool{
+        .name = "terminal_static",
+        .description = "terminal",
+        .model_schema = .{ .name = "terminal_static", .description = "terminal" },
+        .executor_kind = .terminal,
+        .label_arg_kind = .session_id,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    const static_registry: tool_dispatch.Registry = .{ .tools = &.{static_session_tool} };
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(static_registry, arena, .{
+        .id = "static_malformed",
+        .name = "terminal_static",
+        .arguments_json = "not-json",
+    }));
+    try std.testing.expect(!usesTerminalSessionDisplayTarget(static_registry, arena, .{
+        .id = "static_no_session",
+        .name = "terminal_static",
+        .arguments_json = "{}",
+    }));
 }
 
 test "auto permission lifecycle deferral applies only to shell run" {

@@ -18,6 +18,7 @@ const secret = @import("../../auth/secret.zig");
 const credentials = @import("../../auth/credentials.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const tool_projection = @import("../../tooling/tool_projection.zig");
 const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
@@ -1882,7 +1883,21 @@ fn preparationExecutionStatus(status: runtime_tool_contracts.ToolExecutionStatus
     };
 }
 
-fn prepareNoIdempotentTerminal(_: ?*anyopaque, _: Allocator, _: ToolCall) anyerror!?tool_preparation.CallbackTerminal {
+fn prepareNoIdempotentTerminal(
+    _: ?*anyopaque,
+    alloc: Allocator,
+    call: ToolCall,
+) anyerror!?tool_preparation.CallbackTerminal {
+    if (comptime builtin.is_test) {
+        for (TestHooks.idempotent_skip_names) |name| {
+            if (std.mem.eql(u8, name, call.name)) {
+                return .{
+                    .model_output = try alloc.dupe(u8, "idempotent skip"),
+                    .status = .success,
+                };
+            }
+        }
+    }
     return null;
 }
 
@@ -2050,6 +2065,7 @@ fn settleFailedContextGate(
 
 pub const TestHooks = if (builtin.is_test) struct {
     pub var context_gate_commit: ?*const fn () Allocator.Error!void = null;
+    pub var idempotent_skip_names: []const []const u8 = &.{};
 } else struct {};
 
 fn commitSelectedContext(
@@ -4267,6 +4283,41 @@ test "vision policy keeps image route and tool visibility coherent" {
         }
     }
 }
+
+const LazyToolDisplayTarget = struct {
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    call: ToolCall,
+    workspace_root: []const u8,
+    cached: ??[]const u8 = null,
+
+    fn get(self: *LazyToolDisplayTarget) !?[]const u8 {
+        if (self.cached) |value| return value;
+        const resolved = if (self.deps.resolve_tool_action_display_target) |resolve|
+            try resolve(self.deps.ctx, self.arena, self.call)
+        else
+            null;
+        self.cached = resolved;
+        return resolved;
+    }
+
+    fn getUnlessTerminalSession(self: *LazyToolDisplayTarget) !?[]const u8 {
+        if (runtime_tool_admission.usesTerminalSessionDisplayTarget(
+            self.deps.tool_registry,
+            self.arena,
+            self.call,
+        )) {
+            return tooling_presentation.resolveTerminalDisplayTargetFromProjection(
+                self.arena,
+                self.deps.tool_registry,
+                self.workspace_root,
+                null,
+                self.call,
+            );
+        }
+        return self.get();
+    }
+};
 
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
@@ -6931,7 +6982,11 @@ fn processQueuedPromptLoop(
                         finish_trace.finish("interrupted");
                         return;
                     }
-                    if (!runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(parallel_call.name)) {
+                    if (!try runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(
+                        deps.tool_registry,
+                        arena,
+                        parallel_call,
+                    )) {
                         parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call, null, advertised_dynamic_tool_names);
                     }
 
@@ -7178,10 +7233,12 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            var tool_display_target = if (deps.resolve_tool_action_display_target) |resolve|
-                try resolve(deps.ctx, arena, tool_call)
-            else
-                null;
+            var tool_display_target = LazyToolDisplayTarget{
+                .deps = deps,
+                .arena = arena,
+                .call = tool_call,
+                .workspace_root = config.workspace_root,
+            };
             last_tool_call_name = tool_call.name;
             last_tool_call_id = tool_call.id;
             debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
@@ -7247,7 +7304,7 @@ fn processQueuedPromptLoop(
                             turn_id,
                             tool_call,
                             false,
-                            tool_display_target,
+                            try tool_display_target.getUnlessTerminalSession(),
                             execution,
                             prepared.model_output,
                             prepared.memory,
@@ -7376,7 +7433,7 @@ fn processQueuedPromptLoop(
                                     turn_id,
                                     tool_call,
                                     false,
-                                    tool_display_target,
+                                    try tool_display_target.getUnlessTerminalSession(),
                                     execution,
                                     safe_output,
                                     prepared_terminal.memory,
@@ -7421,7 +7478,7 @@ fn processQueuedPromptLoop(
                                     turn_id,
                                     tool_call,
                                     false,
-                                    tool_display_target,
+                                    try tool_display_target.getUnlessTerminalSession(),
                                     execution,
                                     safe_output,
                                     prepared_terminal.memory,
@@ -7466,7 +7523,7 @@ fn processQueuedPromptLoop(
                                     turn_id,
                                     stream_ctx.provisional_statuses.presentation_group_id,
                                     tool_call,
-                                    tool_display_target,
+                                    try tool_display_target.getUnlessTerminalSession(),
                                     advertised_dynamic_tool_names,
                                 );
                                 const execution: ToolExecutionResult = .{
@@ -7481,7 +7538,7 @@ fn processQueuedPromptLoop(
                                     turn_id,
                                     tool_call,
                                     status_started,
-                                    tool_display_target,
+                                    try tool_display_target.getUnlessTerminalSession(),
                                     execution,
                                     safe_output,
                                     prepared_terminal.memory,
@@ -7525,7 +7582,7 @@ fn processQueuedPromptLoop(
                                     turn_id,
                                     tool_call,
                                     false,
-                                    tool_display_target,
+                                    try tool_display_target.getUnlessTerminalSession(),
                                     execution,
                                     safe_output,
                                     prepared_terminal.memory,
@@ -7584,7 +7641,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     tool_call,
                     false,
-                    tool_display_target,
+                    try tool_display_target.getUnlessTerminalSession(),
                     execution,
                     safe_tool_output,
                     prepared.memory,
@@ -7664,7 +7721,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         tool_call,
                         false,
-                        tool_display_target,
+                        try tool_display_target.getUnlessTerminalSession(),
                         execution,
                         safe_tool_output,
                         prepared.memory,
@@ -7708,7 +7765,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         tool_call,
                         false,
-                        tool_display_target,
+                        try tool_display_target.getUnlessTerminalSession(),
                         execution,
                         safe_tool_output,
                         prepared.memory,
@@ -7897,10 +7954,13 @@ fn processQueuedPromptLoop(
                 action_permission_mode,
                 lifecycle.scope.kind == .interactive,
             );
-            if (!runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(tool_call.name) and
-                !defer_auto_command_lifecycle)
-            {
-                status_started = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, tool_call, tool_display_target, advertised_dynamic_tool_names);
+            const defer_visible_lifecycle = try runtime_tool_admission.deferVisibleLifecycleUntilAfterPermission(
+                deps.tool_registry,
+                arena,
+                tool_call,
+            );
+            if (!defer_visible_lifecycle and !defer_auto_command_lifecycle) {
+                status_started = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, tool_call, try tool_display_target.get(), advertised_dynamic_tool_names);
             }
 
             var file_call_arena_state: std.heap.ArenaAllocator = undefined;
@@ -7996,7 +8056,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         stream_ctx.provisional_statuses.presentation_group_id,
                         execution_call,
-                        tool_display_target,
+                        try tool_display_target.getUnlessTerminalSession(),
                         advertised_dynamic_tool_names,
                     );
                 }
@@ -8007,7 +8067,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    try tool_display_target.getUnlessTerminalSession(),
                     "Cancelled",
                     advertised_dynamic_tool_names,
                 );
@@ -8087,17 +8147,18 @@ fn processQueuedPromptLoop(
                             turn_id,
                             null,
                             execution_call,
-                            tool_display_target,
+                            try tool_display_target.getUnlessTerminalSession(),
                             advertised_dynamic_tool_names,
                         );
                     }
-                    try runtime_tool_presentation.finishDeniedToolStatus(
+                    _ = try stream_ctx.provisional_statuses.finishDeniedCall(
                         deps,
+                        stream_ctx.alloc,
                         call_allocator,
                         turn_id,
                         execution_call,
                         status_started,
-                        tool_display_target,
+                        try tool_display_target.getUnlessTerminalSession(),
                         "Cancelled",
                         advertised_dynamic_tool_names,
                     );
@@ -8126,7 +8187,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         stream_ctx.provisional_statuses.presentation_group_id,
                         execution_call,
-                        tool_display_target,
+                        try tool_display_target.getUnlessTerminalSession(),
                         advertised_dynamic_tool_names,
                     );
                 }
@@ -8148,7 +8209,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    try tool_display_target.getUnlessTerminalSession(),
                     failure,
                     prepared_failure.model_output,
                     prepared_failure.memory,
@@ -8229,7 +8290,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         stream_ctx.provisional_statuses.presentation_group_id,
                         execution_call,
-                        tool_display_target,
+                        try tool_display_target.get(),
                         advertised_dynamic_tool_names,
                     );
                 }
@@ -8240,7 +8301,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    try tool_display_target.getUnlessTerminalSession(),
                     runtime_tool_admission.permissionDeniedStatusLabel(reason),
                     advertised_dynamic_tool_names,
                 );
@@ -8323,7 +8384,7 @@ fn processQueuedPromptLoop(
                 execution_authority,
             );
             if (file_display_path) |display_path| {
-                tool_display_target = display_path;
+                tool_display_target.cached = display_path;
             }
 
             if (!status_started) {
@@ -8333,7 +8394,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     stream_ctx.provisional_statuses.presentation_group_id,
                     execution_call,
-                    tool_display_target,
+                    try tool_display_target.get(),
                     advertised_dynamic_tool_names,
                 );
             }
@@ -8397,7 +8458,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    try tool_display_target.get(),
                     "Cancelled",
                     advertised_dynamic_tool_names,
                 );
@@ -8515,7 +8576,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    try tool_display_target.get(),
                     execution,
                     advertised_dynamic_tool_names,
                 );
@@ -8694,7 +8755,7 @@ fn processQueuedPromptLoop(
                 turn_id,
                 execution_call,
                 status_started,
-                tool_display_target,
+                try tool_display_target.get(),
                 execution,
                 safe_tool_output,
                 prepared.memory,

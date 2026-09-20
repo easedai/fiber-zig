@@ -1122,6 +1122,606 @@ test "shell lifecycle resolves one display target before execution" {
     try std.testing.expectEqualStrings("npm run dev", hooks.tool_display_target.?);
 }
 
+test "blocked shell.stop with unindexed session id does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const blocked_calls = [_]ToolCall{.{
+        .id = "stop_blocked",
+        .name = "shell",
+        .arguments_json = stop_arguments,
+        .argument_integrity = .malformed_json,
+    }};
+    const blocked_completions = [_]FakeCompletion{
+        .{ .tool_calls = &blocked_calls },
+        .{ .content = "recovered" },
+    };
+    var blocked_gateway = FakeGateway.init(alloc, &blocked_completions);
+    defer blocked_gateway.deinit();
+    var blocked_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer blocked_hooks.deinit();
+    blocked_hooks.tool_display_target = "session terminal-unindexed-session";
+    var blocked_fixture = PromptFixture{};
+    var blocked_config = blocked_fixture.config();
+    blocked_config.advertised_tool_names = &terminal_advertised_names;
+    blocked_config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&blocked_gateway, &blocked_hooks, blocked_config, blocked_fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), blocked_hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 0), blocked_hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), blocked_hooks.executed_names.items.len);
+
+    const permitted_calls = [_]ToolCall{toolCall(
+        "stop_permitted",
+        "shell",
+        stop_arguments,
+    )};
+    const permitted_completions = [_]FakeCompletion{
+        .{ .tool_calls = &permitted_calls },
+        .{ .content = "done" },
+    };
+    var permitted_gateway = FakeGateway.init(alloc, &permitted_completions);
+    defer permitted_gateway.deinit();
+    var permitted_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer permitted_hooks.deinit();
+    permitted_hooks.tool_display_target = "session terminal-unindexed-session";
+    permitted_hooks.exec_plans = &.{.{ .result = .{
+        .status = .success,
+        .model_output = "{}",
+    } }};
+    const PermissionFixture = struct {
+        fn request(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: permission_auto_classifier.ReviewTurnContext,
+            _: types.PermissionMode,
+            _: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            _: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            return .{
+                .decision = .once,
+                .execution_authority = .ordinary,
+                .human_approval = .once,
+            };
+        }
+    };
+    var permission_fixture = PermissionFixture{};
+    permitted_hooks.permission_request_override = .{
+        .context = &permission_fixture,
+        .request_fn = PermissionFixture.request,
+    };
+    var permitted_fixture = PromptFixture{};
+    var permitted_config = permitted_fixture.config();
+    permitted_config.advertised_tool_names = &terminal_advertised_names;
+    permitted_config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&permitted_gateway, &permitted_hooks, permitted_config, permitted_fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), permitted_hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 1), permitted_hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("shell", permitted_hooks.executed_names.items[0]);
+    var active_count: usize = 0;
+    for (permitted_hooks.lifecycle_events.items) |event| switch (event) {
+        .progress => |progress| {
+            try std.testing.expectEqualStrings(
+                "start shell session terminal-unindexed-session",
+                progress.text,
+            );
+            active_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), active_count);
+}
+
+test "permission-denied shell.stop with unindexed session id does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall(
+        "stop_denied",
+        "shell",
+        stop_arguments,
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "denied" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.permission_decisions = &.{.deny};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqualStrings("shell", hooks.permission_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    var denied_count: usize = 0;
+    for (hooks.lifecycle_events.items) |event| switch (event) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(types.ToolOutcomeKind.denied, terminal.outcome.kind);
+            try std.testing.expectEqualStrings("Denied shell session terminal-unindexed-session", terminal.outcome.summary);
+            denied_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), denied_count);
+}
+
+test "permission-cancelled shell.stop with unindexed session id does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall(
+        "stop_cancelled",
+        "shell",
+        stop_arguments,
+    )};
+    const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    var fixture = PromptFixture{};
+    hooks.cancel_on_permission = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqualStrings("shell", hooks.permission_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    var cancelled_count: usize = 0;
+    for (hooks.lifecycle_events.items) |event| switch (event) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, terminal.outcome.kind);
+            try std.testing.expectEqualStrings("Cancelled shell session terminal-unindexed-session", terminal.outcome.summary);
+            cancelled_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), cancelled_count);
+}
+
+test "live-authority revalidation cancel of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall(
+        "stop_revalidate_cancel",
+        "shell",
+        stop_arguments,
+    )};
+    const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+
+    const PermissionFixture = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        calls: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: permission_auto_classifier.ReviewTurnContext,
+            _: types.PermissionMode,
+            _: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            _: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 1) {
+                return .{
+                    .decision = .once,
+                    .execution_authority = .ordinary,
+                    .human_approval = .once,
+                };
+            }
+            self.cancel_flag.store(true, .seq_cst);
+            return error.Cancelled;
+        }
+    };
+    const LiveProvider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"shell"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = self.calls,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var fixture = PromptFixture{};
+    var permission_fixture = PermissionFixture{ .cancel_flag = &fixture.cancel_flag };
+    var provider = LiveProvider{};
+    hooks.permission_request_override = .{
+        .context = &permission_fixture,
+        .request_fn = PermissionFixture.request,
+    };
+    hooks.live_tool_authority = .{
+        .context = &provider,
+        .resolve_fn = LiveProvider.resolve,
+    };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), provider.calls);
+    try std.testing.expectEqual(@as(usize, 2), permission_fixture.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    var cancelled_count: usize = 0;
+    for (hooks.lifecycle_events.items) |event| switch (event) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, terminal.outcome.kind);
+            try std.testing.expectEqualStrings(
+                "Cancelled shell session terminal-unindexed-session",
+                terminal.outcome.summary,
+            );
+            cancelled_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), cancelled_count);
+}
+
+test "permission preflight failure of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall(
+        "stop_preflight_failure",
+        "shell",
+        stop_arguments,
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.permission_failure_names = &.{"shell"};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
+    try std.testing.expectEqualStrings("shell", hooks.rejected_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    var active_count: usize = 0;
+    var failed_count: usize = 0;
+    for (hooks.lifecycle_events.items) |event| switch (event) {
+        .progress => |progress| {
+            try std.testing.expectEqualStrings("start shell session terminal-unindexed-session", progress.text);
+            active_count += 1;
+        },
+        .terminal => |terminal| {
+            try std.testing.expectEqual(types.ToolOutcomeKind.failed, terminal.outcome.kind);
+            try std.testing.expectEqualStrings("Failed shell session terminal-unindexed-session: preflight failed", terminal.outcome.summary);
+            failed_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), active_count);
+    try std.testing.expectEqual(@as(usize, 1), failed_count);
+}
+
+fn expectUnindexedShellStopDidNotResolve(hooks: *const FakeAgentRuntimeDeps) !void {
+    try std.testing.expectEqual(@as(usize, 0), hooks.tool_display_target_resolve_count);
+    try std.testing.expectEqual(@as(usize, 0), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+}
+
+fn configureUnindexedShellStop(config: *runtime_config.Config) void {
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+}
+
+test "PreToolUse block of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_lifecycle_block", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+    defer lifecycle_runtime.deinit();
+    var handler = PreToolUseTestHandler{
+        .alloc = alloc,
+        .action = .{ .block = "nope" },
+    };
+    defer handler.deinit();
+    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
+
+    try runFakePromptWithLifecycle(
+        &gateway,
+        &hooks,
+        config,
+        fixture.job(),
+        testLifecycleContext(view, alloc, fixture.workspace_root),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), handler.calls);
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+    var failed_count: usize = 0;
+    for (hooks.lifecycle_events.items) |event| switch (event) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(types.ToolOutcomeKind.failed, terminal.outcome.kind);
+            try std.testing.expectEqualStrings(
+                "Failed shell session terminal-unindexed-session",
+                terminal.outcome.summary,
+            );
+            failed_count += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), failed_count);
+}
+
+test "PreToolUse fail-closed of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_lifecycle_failed_closed", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+    defer lifecycle_runtime.deinit();
+    var handler = PreToolUseTestHandler{
+        .alloc = alloc,
+        .action = .fail,
+    };
+    defer handler.deinit();
+    const view = try registerPreToolUseTestHandler(&lifecycle_runtime, &handler);
+
+    try runFakePromptWithLifecycle(
+        &gateway,
+        &hooks,
+        config,
+        fixture.job(),
+        testLifecycleContext(view, alloc, fixture.workspace_root),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), handler.calls);
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+}
+
+test "idempotent skip of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    defer {
+        runtime_orchestrator.TestHooks.idempotent_skip_names = &.{};
+    }
+    runtime_orchestrator.TestHooks.idempotent_skip_names = &.{"shell"};
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_idempotent_skip", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+}
+
+test "prepared validation failure of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_prepared_validation", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.validation_failure_names = &.{"shell"};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+    try std.testing.expectEqual(@as(usize, 1), hooks.validated_names.items.len);
+}
+
+test "prepared availability failure of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_prepared_availability", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.availability_failure_names = &.{"shell"};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+    try std.testing.expectEqual(@as(usize, 1), hooks.availability_checked_names.items.len);
+}
+
+test "file mutation preflight failure does not execute or consult permission" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    const calls = [_]ToolCall{toolCall(
+        "write_preflight",
+        "write_file",
+        "{\"path\":\"\",\"content\":\"x\"}",
+    )};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+}
+
+test "unsupported terminal does not execute or consult permission" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    const calls = [_]ToolCall{toolCall("missing", "missing_tool", "{}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.validation_not_registered_names = &.{"missing_tool"};
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+}
+
+test "runtime validation failure of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_runtime_validation", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.validation_failure_names = &.{"shell"};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+    try std.testing.expectEqual(@as(usize, 1), hooks.validated_names.items.len);
+}
+
+test "runtime availability failure of shell.stop does not resolve display target" {
+    const alloc = std.testing.allocator;
+    const stop_arguments = "{\"action\":\"stop\",\"session_id\":\"terminal-unindexed-session\"}";
+    const calls = [_]ToolCall{toolCall("stop_runtime_availability", "shell", stop_arguments)};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "recovered" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_display_target = "session terminal-unindexed-session";
+    hooks.availability_failure_names = &.{"shell"};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    configureUnindexedShellStop(&config);
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectUnindexedShellStopDidNotResolve(&hooks);
+    try std.testing.expectEqual(@as(usize, 1), hooks.availability_checked_names.items.len);
+}
+
 test "processQueuedPrompt keeps sampled root mode through permission and execution" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall(

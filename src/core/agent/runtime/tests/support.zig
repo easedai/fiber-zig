@@ -1320,8 +1320,11 @@ pub const FakeAgentRuntimeDeps = struct {
             std.fmt.allocPrint(arena, "done {s}", .{call.name});
     }
 
-    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
-        return std.fmt.allocPrint(arena, "{s} {s}", .{ label, call.name });
+    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+        return if (display_target) |target|
+            std.fmt.allocPrint(arena, "{s} {s} {s}", .{ label, call.name, target })
+        else
+            std.fmt.allocPrint(arena, "{s} {s}", .{ label, call.name });
     }
 
     fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
