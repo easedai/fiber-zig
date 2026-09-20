@@ -1107,7 +1107,15 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ImagePreparationFailed => image_attachments.image_preparation_failed_notice,
         error.ModelImageCapabilityUnavailable => image_attachments.model_image_capability_unavailable_notice,
+        error.ChatGptRefreshRejected => credentials.missing_chatgpt_credential_message,
         else => null,
+    };
+}
+
+fn askErrorJsonCode(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ChatGptRefreshRejected => "MissingCredentials",
+        else => @errorName(err),
     };
 }
 
@@ -1234,7 +1242,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
             try deps.write_stderr(deps.stderr_ctx, "\n");
             return 1;
         }
-        const json = try renderErrorJsonResult(alloc, @errorName(err));
+        const json = try renderErrorJsonResult(alloc, askErrorJsonCode(err));
         defer alloc.free(json);
         try deps.write_stdout(deps.stdout_ctx, json);
         return 1;
@@ -1329,17 +1337,29 @@ fn missingCredentialResult(
     };
 }
 
+fn credentialLoadResult(
+    alloc: Allocator,
+    options: RunOptions,
+    provider: model_provider.ProviderId,
+    err: anyerror,
+) !PromptRunResult {
+    if (err == error.ChatGptRefreshRejected) {
+        return missingCredentialResult(alloc, options, provider);
+    }
+    return err;
+}
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, cfg: Config, options: RunOptions) !PromptRunResult {
     var owned_prompt = try alloc.dupe(u8, prompt);
     defer alloc.free(owned_prompt);
 
     try checkHeadlessCancellation(options.deps);
-    var startup = try options.deps.load_startup_state(
+    var startup = options.deps.load_startup_state(
         alloc,
         cfg.oauth_transport,
         cfg.default_model,
         cfg.default_agent_step_limit,
-    );
+    ) catch |err| return credentialLoadResult(alloc, options, .codex, err);
     defer startup.deinit(alloc);
     try checkHeadlessCancellation(options.deps);
 
@@ -1477,12 +1497,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const credential: *const credentials.Credential = if (startup_matches_final_model)
         &startup.credential.?
     else routed: {
-        const resolution = try credentials.resolveForProvider(
+        const resolution = credentials.resolveForProvider(
             alloc,
             cfg.oauth_transport,
             .refresh_if_needed,
             ctx.provider,
-        );
+        ) catch |err| return credentialLoadResult(alloc, options, ctx.provider, err);
         routed_credential = resolution.credential;
         if (routed_credential == null) {
             return missingCredentialResult(alloc, options, ctx.provider);
@@ -3919,6 +3939,10 @@ fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, default_
     return state;
 }
 
+fn testRefreshRejectedStartup(_: Allocator, _: oauth_transport.Provider, _: []const u8, _: usize) !app_lifecycle.StartupState {
+    return error.ChatGptRefreshRejected;
+}
+
 fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, default_model: []const u8, default_agent_step_limit: usize) !app_lifecycle.StartupState {
     var state = app_lifecycle.StartupState{ .agent_step_limit = default_agent_step_limit };
     errdefer state.deinit(alloc);
@@ -5344,6 +5368,11 @@ test "image preparation failure has stable text and JSON contracts" {
     );
     try std.testing.expect(askErrorNotice(error.Cancelled) == null);
     try std.testing.expect(askErrorNotice(error.TimedOut) == null);
+    try std.testing.expectEqualStrings(
+        credentials.missing_chatgpt_credential_message,
+        askErrorNotice(error.ChatGptRefreshRejected).?,
+    );
+    try std.testing.expect(askErrorNotice(error.ChatGptOAuthRequestFailed) == null);
 
     const json = try renderErrorJsonResult(alloc, @errorName(error.ImagePreparationFailed));
     defer alloc.free(json);
@@ -8474,6 +8503,51 @@ test "json run with missing API key prints diagnostic then final object" {
         "{\"ok\":true,\"kind\":\"ask\",\"data\":{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"input_tokens\":null,\"output_tokens\":null,\"context\":{\"used_tokens\":null,\"window_tokens\":null},\"error\":\"MissingCredentials\"}}\n",
         stdout_capture.bytes.items,
     );
+}
+
+test "first prompt after a retired Codex login uses missing-credential guidance" {
+    const alloc = std.testing.allocator;
+    const expected_stderr = "fiber ask: " ++ credentials.missing_credential_message ++ "\n";
+    const expected_json =
+        "{\"ok\":true,\"kind\":\"ask\",\"data\":{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"input_tokens\":null,\"output_tokens\":null,\"context\":{\"used_tokens\":null,\"window_tokens\":null},\"error\":\"MissingCredentials\"}}\n";
+
+    {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+
+        const exit_code = try runWithDeps(
+            alloc,
+            &.{"hello"},
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testRefreshRejectedStartup),
+        );
+
+        try std.testing.expectEqual(@as(u8, 1), exit_code);
+        try std.testing.expectEqualStrings(expected_stderr, stderr_capture.bytes.items);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "ChatGptRefreshRejected") == null);
+        try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
+    }
+
+    {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+
+        const exit_code = try runWithDeps(
+            alloc,
+            &.{ "--json", "hello" },
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testRefreshRejectedStartup),
+        );
+
+        try std.testing.expectEqual(@as(u8, 1), exit_code);
+        try std.testing.expectEqualStrings(expected_stderr, stderr_capture.bytes.items);
+        try std.testing.expectEqualStrings(expected_json, stdout_capture.bytes.items);
+        try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "ChatGptRefreshRejected") == null);
+    }
 }
 
 test "recovery continuation checks local checkpoint before credentials" {

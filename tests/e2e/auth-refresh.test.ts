@@ -23,6 +23,8 @@ import {
 const TIMEOUT = 30_000;
 const EXPIRED_REFRESH_TOKEN = "expired-refresh-token";
 const RETRY_REFRESH_TOKEN = "retry-refresh-token";
+const CODEX_LOGIN_MESSAGE =
+  "fiber needs a Codex subscription login for this model. Run fiber auth login codex.";
 
 // `fiber --json` wraps payloads as {ok, kind, data}; assertions read from data.
 function jsonData(stdout: string): any {
@@ -158,6 +160,10 @@ test(
       expect(first.code).not.toBe(0);
       expect(existsSync(authPath)).toBe(false);
       expect(tokens.requests).toHaveLength(1);
+      const firstOutput = `${first.stdout}\n${first.stderr}`;
+      expect(firstOutput).toContain(CODEX_LOGIN_MESSAGE);
+      expect(firstOutput).not.toContain("ChatGptRefreshRejected");
+      expect(jsonData(first.stdout).error).toBe("MissingCredentials");
 
       const second = await runFx(
         ["ask", "--json", "--no-save", "second attempt without stored login"],
@@ -165,7 +171,8 @@ test(
       );
       expect(second.code).not.toBe(0);
       const secondOutput = `${second.stdout}\n${second.stderr}`;
-      expect(secondOutput).toContain("fiber auth login codex");
+      expect(secondOutput).toContain(CODEX_LOGIN_MESSAGE);
+      expect(jsonData(second.stdout).error).toBe("MissingCredentials");
       expect(tokens.requests).toHaveLength(1);
     } finally {
       codex.stop();
@@ -230,6 +237,9 @@ test(
       expect(existsSync(authPath)).toBe(true);
       expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
       expect(transientTokens.requests).toHaveLength(1);
+      const rejectedOutput = `${rejected.stdout}\n${rejected.stderr}`;
+      expect(rejectedOutput).not.toContain(CODEX_LOGIN_MESSAGE);
+      expect(rejectedOutput).not.toContain("MissingCredentials");
     } finally {
       transientTokens.stop();
       codex.stop();
