@@ -176,6 +176,8 @@ it stays distinguishable.
 
 ## Connect MCP servers
 
+MCP tool results can include PNG, JPEG, GIF, or WebP images alongside text. Fiber sends validated images to models with native image input and retains them for saved-session resume. Text-only models receive a delivery note. Invalid or oversized images are omitted while accompanying text remains available.
+
 Remote MCP servers are configured in `~/.fiber/mcp.json`:
 
 ```json

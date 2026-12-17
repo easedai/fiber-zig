@@ -11251,9 +11251,8 @@ fn discoverServerTools(
 
 fn mcpResponseFrameCap(max_tool_result_bytes: usize) usize {
     // JSON-RPC and MCP content wrappers add bytes around the model-facing result.
-    // Keep the transport cap close to the configured result cap while allowing
-    // normal envelope overhead before the model-facing truncation pass runs.
-    return std.math.add(usize, max_tool_result_bytes, mcp_response_frame_overhead_bytes) catch std.math.maxInt(usize);
+    // Allow a bounded image frame before projecting the smaller text result.
+    return @max(@import("../images/image_data.zig").max_result_frame_bytes, max_tool_result_bytes +| mcp_response_frame_overhead_bytes);
 }
 
 const LegacyInitializeSuccess = struct {

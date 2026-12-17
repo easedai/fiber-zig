@@ -8,6 +8,9 @@ const mrtr = @import("mrtr.zig");
 const protocol_negotiation = @import("protocol_negotiation.zig");
 const tools_feature = @import("features/tools.zig");
 
+const tool_content = @import("../tooling/tool_content.zig");
+const image_data = @import("../images/image_data.zig");
+const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ExtractOptions = struct {
@@ -28,8 +31,8 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
         options.response,
         options.protocol,
         options.output_schema_json,
-        options.max_tool_result_bytes,
-        .{},
+        @max(options.max_tool_result_bytes, image_data.max_result_frame_bytes),
+        .{ .omit_invalid_media = true },
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const raw = try std.fmt.allocPrint(
@@ -58,7 +61,15 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 .{ .parse_numbers = false },
             ) catch return error.McpInvalidJson;
             defer parsed.deinit();
+            var collected = image_data.ImageList{ .alloc = alloc };
+            defer collected.deinit();
+            if (parsed.value.object.getPtr("content")) |content| {
+                try tool_content.projectMediaForText(parsed.arena.allocator(), content, &collected);
+            }
+            const images = try collected.take();
+            errdefer types.freeToolImages(alloc, images);
             break :blk .{
+                .images = images,
                 .model_output = try serialize_capped(
                     alloc,
                     options.server_name,
@@ -516,7 +527,8 @@ test "tool result extracts all content" {
     );
     const content = parsed.value.object.get("result").?.object.get("content").?.array.items;
     try std.testing.expectEqualStrings("hello ", content[0].object.get("text").?.string);
-    try std.testing.expectEqualStrings("AA==", content[1].object.get("data").?.string);
+    try std.testing.expect(content[1].object.get("data") == null);
+    try std.testing.expectEqual(@as(usize, 0), result.images.len);
     try std.testing.expectEqualStrings("world", content[2].object.get("text").?.string);
 }
 
@@ -683,4 +695,26 @@ test "large tool results stay valid, bounded, and secret-masked" {
     try std.testing.expect(
         parsed.value.object.get("result").?.object.get("truncated").?.bool,
     );
+}
+
+test "tool errors retain text, structured content and valid embedded images beside unusable media" {
+    const alloc = std.testing.allocator;
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+    const response = try std.fmt.allocPrint(alloc,
+        \\{{"jsonrpc":"2.0","id":1,"result":{{"isError":true,"structuredContent":{{"stage":"preview"}},"content":[
+        \\{{"type":"text","text":"Preview unavailable"}},
+        \\{{"type":"image","data":"not-base64!","mimeType":"image/png"}},
+        \\{{"type":"image","data":"aGVsbG8=","mimeType":"text/plain"}},
+        \\{{"type":"resource","resource":{{"uri":"file:///preview.png","mimeType":"image/png","blob":"{s}"}}}}]}}}}
+    , .{png});
+    defer alloc.free(response);
+    var result = try extract_legacy(alloc, response);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(tool_mcp_runtime.CallStatus.tool_failure, result.status);
+    try std.testing.expectEqual(@as(usize, 1), result.images.len);
+    try std.testing.expectEqualStrings(png, result.images[0].data);
+    for ([_][]const u8{ "Preview unavailable", "structuredContent", "media omitted" }) |visible|
+        try std.testing.expect(std.mem.find(u8, result.model_output, visible) != null);
+    for ([_][]const u8{ png, "not-base64!", "aGVsbG8=" }) |binary|
+        try std.testing.expect(std.mem.find(u8, result.model_output, binary) == null);
 }

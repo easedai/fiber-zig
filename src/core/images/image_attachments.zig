@@ -1972,7 +1972,7 @@ fn normalizePathInput(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn detectMediaTypeFromBytes(bytes: []const u8) ?[]const u8 {
+pub fn detectMediaTypeFromBytes(bytes: []const u8) ?[]const u8 {
     if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
     if (bytes.len >= 3 and bytes[0] == 0xff and bytes[1] == 0xd8 and bytes[2] == 0xff) return "image/jpeg";
     if (bytes.len >= 6 and (std.mem.eql(u8, bytes[0..6], "GIF87a") or std.mem.eql(u8, bytes[0..6], "GIF89a"))) return "image/gif";
@@ -2046,6 +2046,10 @@ fn image_tile_tokens(width: u32, height: u32) usize {
 /// Decodes pixel dimensions from encoded bytes for the formats
 /// `detectMediaTypeFromBytes` accepts. Returns null for truncated or
 /// unrecognized headers; callers then bill `unknown_image_tokens`.
+pub fn hasImageDimensions(bytes: []const u8) bool {
+    return image_dimensions(bytes) != null;
+}
+
 fn image_dimensions(bytes: []const u8) ?ImageDimensions {
     if (bytes.len >= 24 and
         std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n") and

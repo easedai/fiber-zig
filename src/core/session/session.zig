@@ -2612,6 +2612,7 @@ fn appendExecutionMemoryMessages(
                 .tool_call_id = result.tool_call_id,
                 .tool_name = result.tool_name,
                 .tool_result_status = result.status,
+                .tool_result_memory = if (result.tool_images.len > 0 or result.tool_image_handle != null) .{ .tool_images = result.tool_images, .tool_image_handle = result.tool_image_handle } else null,
                 .tool_result_outcome = borrowedToolOutcome(result.outcome),
             });
         }
@@ -2647,6 +2648,7 @@ pub fn appendExecutionMemoryChatMessages(
                 .tool_call_id = result.tool_call_id,
                 .tool_name = result.tool_name,
                 .tool_result_status = result.status,
+                .tool_result_memory = if (result.tool_images.len > 0 or result.tool_image_handle != null) .{ .tool_images = result.tool_images, .tool_image_handle = result.tool_image_handle } else null,
                 .tool_result_outcome = borrowedToolOutcome(result.outcome),
             });
         }

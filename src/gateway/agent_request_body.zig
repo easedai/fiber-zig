@@ -520,15 +520,36 @@ fn writeChatMessageJsonInner(
             const content = message.content orelse "";
             const denied = if (message.tool_result_outcome) |outcome| outcome.status == .denied else false;
             const failed = if (message.tool_result_outcome) |outcome| outcome.status != .completed else if (message.tool_result_status) |status| status == .failure else false;
-            if (denied) {
-                try writer.writeAll(",\"output\":{\"type\":\"execution-denied\",\"reason\":");
-            } else if (failed) {
-                try writer.writeAll(",\"output\":{\"type\":\"error-text\",\"value\":");
+            const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
+            if (tool_images.len > 0 and !denied) {
+                try writer.writeAll(",\"output\":{\"type\":\"content\",\"value\":[");
+                const text = if (failed) try std.fmt.allocPrint(scratch_alloc, "Tool error: {s}", .{content}) else content;
+                defer if (failed) scratch_alloc.free(text);
+                if (text.len > 0) {
+                    try writer.writeAll("{\"type\":\"text\",\"text\":");
+                    try std.json.Stringify.value(text, .{}, writer);
+                    try writer.writeByte('}');
+                }
+                for (tool_images, 0..) |image, index| {
+                    if (index > 0 or text.len > 0) try writer.writeByte(',');
+                    try writer.writeAll("{\"type\":\"image-data\",\"data\":");
+                    try std.json.Stringify.value(image.data, .{}, writer);
+                    try writer.writeAll(",\"mediaType\":");
+                    try std.json.Stringify.value(image.mime_type, .{}, writer);
+                    try writer.writeByte('}');
+                }
+                try writer.writeAll("]}}]");
             } else {
-                try writer.writeAll(",\"output\":{\"type\":\"text\",\"value\":");
+                if (denied) {
+                    try writer.writeAll(",\"output\":{\"type\":\"execution-denied\",\"reason\":");
+                } else if (failed) {
+                    try writer.writeAll(",\"output\":{\"type\":\"error-text\",\"value\":");
+                } else {
+                    try writer.writeAll(",\"output\":{\"type\":\"text\",\"value\":");
+                }
+                try std.json.Stringify.value(content, .{}, writer);
+                try writer.writeAll("}}]");
             }
-            try std.json.Stringify.value(content, .{}, writer);
-            try writer.writeAll("}}]");
         },
     }
 
@@ -737,6 +758,27 @@ test "writeChatMessageJson serializes tool-result fallbacks and escaped output" 
     try std.testing.expect(std.mem.find(u8, json, "\"toolCallId\":\"\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"toolName\":\"unknown\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"value\":\"line\\n\\ttext\"") != null);
+}
+
+test "Vercel tool-result content carries a distinct caption and image-data part" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeChatMessageJson(alloc, &out.writer, .{
+        .role = .tool,
+        .content = "caption",
+        .tool_result_memory = .{ .tool_images = &.{.{ .data = @constCast("AA=="), .mime_type = @constCast("image/png") }} },
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("content").?.array.items[0].object.get("output").?;
+    try std.testing.expectEqualStrings("content", output.object.get("type").?.string);
+    const parts = output.object.get("value").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), parts.len);
+    try std.testing.expectEqualStrings("caption", parts[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("image-data", parts[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("AA==", parts[1].object.get("data").?.string);
+    try std.testing.expectEqualStrings("image/png", parts[1].object.get("mediaType").?.string);
 }
 
 test "writeChatMessageJson maps tool result outcome to the Vercel output variant" {

@@ -358,6 +358,6 @@ test "MCP feature input-required remains a typed terminal result" {
     defer result.deinit(alloc);
     switch (result) {
         .failure => |body| try std.testing.expect(isInputRequiredFailure(body)),
-        .success => return error.TestUnexpectedResult,
+        .success, .rich => return error.TestUnexpectedResult,
     }
 }

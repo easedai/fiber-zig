@@ -723,6 +723,12 @@ fn toolExecutionResultFromDispatch(
     result: tool_dispatch.AuthorizedDispatchResult,
     metadata: DispatchMetadata,
 ) ToolExecutionResult {
+    var memory = metadata.tool_result_memory;
+    if (result.images.len > 0) {
+        var rich_memory = memory orelse types.ToolResultMemory{};
+        rich_memory.tool_images = result.images;
+        memory = rich_memory;
+    }
     return switch (result.status) {
         .success => .{
             .model_output = result.body,
@@ -730,7 +736,7 @@ fn toolExecutionResultFromDispatch(
             .inner_usage = metadata.inner_usage,
             .web_search_completion = metadata.web_search_completion,
             .web_fetch_completion = metadata.web_fetch_completion,
-            .tool_result_memory = metadata.tool_result_memory,
+            .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
         },
         .failure => .{
@@ -740,7 +746,7 @@ fn toolExecutionResultFromDispatch(
             .inner_usage = metadata.inner_usage,
             .web_search_completion = metadata.web_search_completion,
             .web_fetch_completion = metadata.web_fetch_completion,
-            .tool_result_memory = metadata.tool_result_memory,
+            .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
         },
     };
@@ -1239,6 +1245,10 @@ fn toolRunCommand(
         const output = switch (compatibility) {
             .success => |body| body,
             .failure => |body| body,
+            .rich => {
+                compatibility.deinit(arena);
+                return error.RichCommandOutputUnsupported;
+            },
         };
         if (compatibility == .success and capture != null and output.len > 0) {
             callback.accept(
@@ -1276,6 +1286,7 @@ fn toolRunCommand(
                 .status = switch (compatibility) {
                     .success => .success,
                     .failure => .failure,
+                    .rich => unreachable,
                 },
                 .model_output = output,
             }),
@@ -4666,6 +4677,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
     const read_result = try read_tool_result.call(read_ctx, read_input);
     defer read_result.deinit(arena);
     switch (read_result) {
+        .rich => return error.TestUnexpectedRichResult,
         .success => |page| try expectContains(page, "ephemeral-needle"),
         .failure => return error.TestExpectedReplay,
     }

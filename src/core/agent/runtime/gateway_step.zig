@@ -574,3 +574,24 @@ test "provider-local exact usage reaches session accounting" {
     try std.testing.expectEqual(@as(usize, 0), snapshot.pending.len);
     try std.testing.expectEqual(@as(usize, 0), snapshot.publication_backlog.len);
 }
+
+pub fn projectToolImageMessages(alloc: Allocator, messages: []const types.ChatMessage, supports_images: bool, text_limit: usize) ![]const types.ChatMessage {
+    if (supports_images) return messages;
+    const has_images = for (messages) |message| {
+        if (message.tool_result_memory) |memory| if (memory.tool_images.len > 0 or memory.tool_image_handle != null) break true;
+    } else false;
+    if (!has_images) return messages;
+    const projected = try alloc.dupe(types.ChatMessage, messages);
+    for (projected) |*message| {
+        if (message.tool_result_memory) |*memory| {
+            if (memory.tool_images.len == 0 and memory.tool_image_handle == null) continue;
+            memory.tool_images = &.{};
+            const notice = "[Tool images were retained but not sent because this model does not support image input.]\n";
+            const content = message.content orelse "";
+            const keep = @import("../../config/context_limits.zig").utf8PrefixLength(content, text_limit -| notice.len);
+            memory.truncated = memory.truncated or keep < content.len;
+            message.content = try std.mem.concat(alloc, u8, &.{ notice[0..@min(notice.len, text_limit)], content[0..keep] });
+        }
+    }
+    return projected;
+}

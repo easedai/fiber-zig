@@ -22,6 +22,7 @@ pub const Limits = struct {
     max_metadata_bytes: usize = 128 * 1024,
     max_content_items: usize = 256,
     max_content_field_bytes: usize = 1024 * 1024,
+    omit_invalid_media: bool = false,
     max_input_requests: usize = 32,
     max_request_state_bytes: usize = 64 * 1024,
     schema: json_schema.Limits = .{},
@@ -593,6 +594,7 @@ fn validateContentItem(alloc: Allocator, value: std.json.Value, limits: Limits) 
         return;
     }
     if (std.mem.eql(u8, type_value.string, "image") or std.mem.eql(u8, type_value.string, "audio")) {
+        if (limits.omit_invalid_media) return;
         const data = try requireBoundedString(value.object, "data", limits.max_content_field_bytes);
         _ = try requireBoundedString(value.object, "mimeType", limits.max_title_bytes);
         if (!try validBase64(alloc, data)) return error.InvalidContent;
@@ -647,6 +649,7 @@ fn validateEmbeddedResource(alloc: Allocator, value: std.json.Value, limits: Lim
         }
     }
     if (blob) |content| {
+        if (limits.omit_invalid_media) return;
         if (content != .string or content.string.len > limits.max_content_field_bytes or
             !try validBase64(alloc, content.string))
         {

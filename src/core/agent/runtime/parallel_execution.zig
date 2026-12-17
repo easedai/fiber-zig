@@ -332,7 +332,12 @@ fn duplicateToolResultMemory(
         null;
     errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
 
+    const image_handle = if (memory.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
+    errdefer if (image_handle) |handle| alloc.free(handle);
+    const tool_images = try types.dupeToolImages(alloc, memory.tool_images);
     return .{
+        .tool_images = tool_images,
+        .tool_image_handle = image_handle,
         .output_handle = output_handle,
         .preview = preview,
         .output_bytes = memory.output_bytes,
@@ -365,6 +370,8 @@ fn freeOwnedToolExecutionResult(alloc: Allocator, result: ToolExecutionResult) v
     freeContextNotices(alloc, result.context_notices);
     if (result.command_result_json) |value| alloc.free(value);
     if (result.tool_result_memory) |memory| {
+        types.freeToolImages(alloc, memory.tool_images);
+        if (memory.tool_image_handle) |handle| alloc.free(handle);
         if (memory.output_handle) |value| alloc.free(value);
         if (memory.preview) |value| alloc.free(value);
         if (memory.command_output_replay) |replay| {

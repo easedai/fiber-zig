@@ -1700,6 +1700,7 @@ test "built-in registry uses executable web_fetch implementation" {
     defer result.deinit(std.testing.allocator);
 
     const body = switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
         .success => return error.TestUnexpectedResult,
         .failure => |body| body,
     };

@@ -89,6 +89,7 @@ type RootOptions = {
     | "stall_operation"
     | "stall_startup"
     | "tool_failure"
+    | "image_result"
     | "response_missing_jsonrpc"
     | "response_wrong_jsonrpc"
     | "response_missing_payload"
@@ -257,11 +258,12 @@ type CodexResponse = string | ((body: string) => string | Promise<string>);
 // MCP tool executions pause for a permission review round-trip; those answer
 // clear without consuming the scripted queue, and stay out of `requests` so
 // turn indices match the gateway era (mirrors mcp-http.test.ts).
-function startCodexQueue(responses: CodexResponse[]) {
+function startCodexQueue(responses: CodexResponse[], inputModalities?: string[]) {
   const pending = [...responses];
   const turnRequests: ReturnType<typeof startFakeCodex>["requests"] = [];
   let reviews = 0;
   const codex = startFakeCodex({
+    inputModalities,
     route: async (body: string) => {
       if (body.includes("<permission_review>")) {
         reviews += 1;
@@ -303,12 +305,12 @@ function startDynamicCodex(response: (body: string) => string | Promise<string>)
   return { ...codex, requests: turnRequests };
 }
 
-function startToolCodex(finalText: string) {
+function startToolCodex(finalText: string, inputModalities?: string[]) {
   return startCodexQueue([
     codexToolCall("select_mcp", "mcp_select_tool", { name: TOOL_NAME }),
     codexToolCall("call_mcp", TOOL_NAME, { text: "hello" }),
     codexFinalText(finalText),
-  ]);
+  ], inputModalities);
 }
 
 function writeFakeUrlOpeners(directory: string, script: string): void {
@@ -782,6 +784,54 @@ exec "$FIBER_MCP_FIXTURE_RUNTIME" "$FIBER_MCP_FIXTURE_PATH"
     },
     30_000,
   );
+
+  test("MCP screenshot reaches the provider as an image beside its caption", async () => {
+    const root = createRoot("image-result", MODERN_FIXTURE, { mode: "image_result" });
+    gateway = startToolCodex("Image inspected.", ["text", "image"]);
+    const result = await runFx(
+      ["ask", "--json", "--permission-mode", "auto", "Inspect the stdio tool screenshot."],
+      { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 45_000 },
+    );
+    expect(result.code).toBe(0);
+    const sessionId = JSON.parse(result.stdout).data.session_id;
+    expect(result.stdout).not.toContain("iVBORw0KGgo");
+    const first = JSON.parse(gateway.requests.at(-1)!.body);
+    const resumed = await runFx(
+      ["ask", "--json", "--resume-id", sessionId, "Recall the screenshot."],
+      { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 45_000 },
+    );
+    expect(resumed.code, resumed.stderr).toBe(0);
+    const history = JSON.parse(gateway.requests.at(-1)!.body);
+    for (const request of [first, history]) {
+      const output = request.input.find((item: { call_id?: string; type: string }) =>
+        item.type === "function_call_output" && item.call_id === "call_mcp"
+      ).output;
+      expect(Array.isArray(output)).toBe(true);
+      const image = output.find((part: { type: string }) => part.type === "input_image");
+      expect(image.image_url).toStartWith("data:image/png;base64,");
+      const text = output.find((part: { type: string }) => part.type === "input_text");
+      expect(text.text).toContain("MCP screenshot caption");
+      expect(text.text).not.toContain("iVBORw0KGgo");
+    }
+  }, 100_000);
+
+  test("MCP screenshot gives a text-only model its caption and bounded delivery note", async () => {
+    const root = createRoot("image-text-only", MODERN_FIXTURE, { mode: "image_result" });
+    gateway = startToolCodex("Caption read.");
+    const result = await runFx(
+      ["ask", "--json", "--permission-mode", "auto", "Read the screenshot caption."],
+      { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 45_000 },
+    );
+    expect(result.code).toBe(0);
+    const request = JSON.parse(gateway.requests.at(-1)!.body);
+    const output = request.input.find((item: { call_id?: string; type: string }) =>
+      item.type === "function_call_output" && item.call_id === "call_mcp"
+    ).output;
+    expect(typeof output).toBe("string");
+    expect(output).toContain("MCP screenshot caption");
+    expect(output).toContain("does not support image input");
+    expect(output).not.toContain("iVBORw0KGgo");
+  }, 50_000);
 
   test("top-level mcp add persists stdio and a later ask calls it", async () => {
     const root = createRoot("top-level-add", MODERN_FIXTURE);

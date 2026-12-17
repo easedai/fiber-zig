@@ -15,6 +15,9 @@ or supported by Vercel, Inc. Files in this repository have been modified
 from their upstream form; see the commit history from `fork-point`
 onward for the complete record of changes.
 
+The MCP tool-image result and session handling adapt selected changes from
+vercel-labs/fx commit 071a57448601dee0d974d59b969d807826a353c9.
+
 Both fx and Fiber are licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full license text, and
 THIRD_PARTY_NOTICES.md for third-party material included in this work.

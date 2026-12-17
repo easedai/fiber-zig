@@ -1496,7 +1496,7 @@ export function writeSeededChatGptLogin(
   chmodSync(authPath, 0o600);
 }
 
-export function fakeCodexModelsPayload(extra: string[] = []): object {
+export function fakeCodexModelsPayload(extra: string[] = [], inputModalities = ["text"]): object {
   const models = [
     ...new Set([FAKE_CODEX_DEFAULT_MODEL, "gpt-5.4", ...extra]),
   ].map((slug) => ({
@@ -1505,7 +1505,7 @@ export function fakeCodexModelsPayload(extra: string[] = []): object {
     supported_in_api: true,
     supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
     additional_speed_tiers: [],
-    input_modalities: ["text"],
+    input_modalities: inputModalities,
     context_window: 272000,
   }));
   return { models };
@@ -1596,6 +1596,7 @@ export function codexLatestToolResult(body: string): { callId: string; output: s
 export type FakeCodexOptions = {
   accountId?: string;
   extraModels?: string[];
+  inputModalities?: string[];
   unauthorizedResponses?: number;
   route?: (body: string) => string | Promise<string>;
 };
@@ -1616,7 +1617,7 @@ export function startFakeCodex(options: FakeCodexOptions = {}) {
       const recorded = { path, authorization: req.headers.get("authorization") };
       if (path === "/models") {
         modelRequests.push({ ...recorded, url: req.url });
-        return Response.json(fakeCodexModelsPayload(options.extraModels));
+        return Response.json(fakeCodexModelsPayload(options.extraModels, options.inputModalities));
       }
       if (path === "/token") {
         tokenRequests.push({ ...recorded, body: await req.text() });

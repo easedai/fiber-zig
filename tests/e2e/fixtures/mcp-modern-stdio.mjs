@@ -542,6 +542,20 @@ function handle(message) {
   }
   if (message.method === "tools/call") {
     if (mode === "stall_operation") return;
+    if (mode === "image_result") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          resultType: "complete",
+          content: [
+            { type: "text", text: "MCP screenshot caption" },
+            { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==" },
+          ],
+        },
+      });
+      return;
+    }
     if (mode === "tool_failure") {
       send({
         jsonrpc: "2.0",

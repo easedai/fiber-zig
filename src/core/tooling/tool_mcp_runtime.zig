@@ -213,17 +213,26 @@ pub const CallStatus = enum {
 
 pub const CallResult = struct {
     model_output: []const u8,
+    images: []types.ToolImage = &.{},
     status: CallStatus = .success,
     input_required: ?InputRequired = null,
 
     pub fn deinit(self: *CallResult, alloc: Allocator) void {
         alloc.free(self.model_output);
+        types.freeToolImages(alloc, self.images);
         self.deinitInputRequired(alloc);
         self.* = undefined;
     }
 
+    pub fn takeImages(self: *CallResult) []types.ToolImage {
+        const images = self.images;
+        self.images = &.{};
+        return images;
+    }
+
     pub fn takeModelOutput(self: *CallResult, alloc: Allocator) []const u8 {
         const model_output = self.model_output;
+        types.freeToolImages(alloc, self.images);
         self.deinitInputRequired(alloc);
         self.* = undefined;
         return model_output;

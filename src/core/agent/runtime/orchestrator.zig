@@ -2518,6 +2518,7 @@ fn finishPendingParallelCancelled(
                 &prepared.memory,
                 execution.tool_result_memory,
             );
+            try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
             _ = try provisional_statuses.finishExecutedCall(
                 deps,
                 provisional_alloc,
@@ -4325,7 +4326,7 @@ fn processQueuedPromptLoop(
     lifecycle: LifecycleContext,
     config: Config,
     job: QueuedPrompt,
-    request_capabilities: model_capabilities.Capabilities,
+    initial_request_capabilities: model_capabilities.Capabilities,
     base_nested_terminal_advertised: bool,
     base_nested_subagent_advertised: bool,
     base_nested_read_tool_result_advertised: bool,
@@ -4346,6 +4347,8 @@ fn processQueuedPromptLoop(
     agent: *runtime_agent.Agent,
     refresh_state: *ProjectContextRefresh,
 ) !void {
+    var request_capabilities = initial_request_capabilities;
+    var tool_image_capabilities_resolved = false;
     var stable_prefix = stable_prefix_ptr.*;
     defer stable_prefix_ptr.* = stable_prefix;
     const history_messages = history_messages_ptr.*;
@@ -4817,11 +4820,22 @@ fn processQueuedPromptLoop(
                 subagent_request_eligible,
                 terminal_request_messages,
             );
-            const request_messages = try project_read_tool_result_request_messages(
+            const result_request_messages = try project_read_tool_result_request_messages(
                 overlay_arena,
                 read_tool_result_request_eligible,
                 subagent_request_messages,
             );
+            if (!tool_image_capabilities_resolved and request_capabilities.image_input_support == .unknown) {
+                for (result_request_messages) |message| {
+                    const memory = message.tool_result_memory orelse continue;
+                    if (memory.tool_images.len == 0 and memory.tool_image_handle == null) continue;
+                    request_capabilities = try deps.resolve_model_capabilities(deps.ctx, overlay_arena, gateway_model);
+                    tool_image_capabilities_resolved = true;
+                    break;
+                }
+            }
+            const materialized_messages = if (request_capabilities.image_input_support == .native) try runtime_execution_memory.materializeToolImages(overlay_arena, config, result_request_messages) else result_request_messages;
+            const request_messages = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, request_capabilities.image_input_support == .native, config.max_tool_result_bytes);
             last_gateway_message_count = request_messages.len;
             const provider_opts = model_capabilities.resolveProviderOptionsForCapabilities(request_capabilities, config.effort, route_fast_mode);
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, route_fast_mode, config.effort, provider_opts);
@@ -8722,6 +8736,7 @@ fn processQueuedPromptLoop(
                 &prepared.memory,
                 execution.tool_result_memory,
             );
+            try runtime_execution_memory.retainToolImages(arena, config, tool_call, &prepared);
             runtime_execution_memory.finalizeCommandReplay(
                 arena,
                 tool_call,
